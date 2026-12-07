@@ -1,6 +1,6 @@
 <div align="center">
 
-# WindInput_Symbol —— 符影符号面板
+# WindInput_Symbol —— 符影符号面板（清风输入法符号输入辅助工具）
 
 Windows 符号输入浮窗：5102 个符号双击即打进任何窗口，emoji 彩色渲染，配置文件驱动，单文件 3 MB。
 
