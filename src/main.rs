@@ -1,0 +1,2450 @@
+//! WindInput_Symbol —— 符影符号面板（配置驱动，Rust + egui）
+//!
+//! 界面层级/顺序完全来自 symbols.json：一级分类 → 二级分类 → 符号，
+//! 程序不依赖任何分类 id，也不写死分类名。
+#![windows_subsystem = "windows"] // 不弹黑色控制台窗口
+mod config;
+mod glyph;
+mod win;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use config::{Config, Entry, Settings};
+use egui::{
+    pos2, vec2, Align2, Color32, FontId, Id, Rect, Rounding, Sense, Stroke, TextureId,
+};
+use windows::Win32::Foundation::HWND;
+
+// ---------- 配色：浅色（照原程序：白卡片、蓝色选中）/ 深色 ----------
+use std::sync::atomic::{AtomicBool, Ordering};
+static DARK: AtomicBool = AtomicBool::new(false);
+
+fn dark() -> bool {
+    DARK.load(Ordering::Relaxed)
+}
+fn set_dark(on: bool) {
+    DARK.store(on, Ordering::Relaxed);
+}
+
+macro_rules! theme {
+    ($l:expr, $d:expr) => {
+        if dark() {
+            Color32::from_rgb($d .0, $d .1, $d .2)
+        } else {
+            Color32::from_rgb($l .0, $l .1, $l .2)
+        }
+    };
+}
+
+fn bg() -> Color32 {
+    theme!((0xF5, 0xF6, 0xF8), (0x1F, 0x23, 0x29))
+}
+fn card() -> Color32 {
+    theme!((0xFF, 0xFF, 0xFF), (0x2A, 0x2F, 0x37))
+}
+fn border() -> Color32 {
+    theme!((0xE2, 0xE6, 0xEB), (0x3B, 0x42, 0x4B))
+}
+fn text_c() -> Color32 {
+    theme!((0x25, 0x2A, 0x31), (0xE8, 0xEB, 0xEF))
+}
+fn dim_c() -> Color32 {
+    theme!((0x8B, 0x92, 0x9B), (0x8D, 0x96, 0xA1))
+}
+fn blue() -> Color32 {
+    theme!((0x2E, 0x7C, 0xF6), (0x5C, 0xA0, 0xFF))
+}
+fn blue_bg() -> Color32 {
+    theme!((0xED, 0xF4, 0xFF), (0x25, 0x3A, 0x59))
+}
+fn red() -> Color32 {
+    theme!((0xF0, 0x45, 0x45), (0xFF, 0x5C, 0x5C))
+}
+fn hover_bg() -> Color32 {
+    theme!((0xF2, 0xF7, 0xFF), (0x35, 0x3D, 0x47))
+}
+/// 下拉列表里鼠标所在行：用中性灰，别和“已选中”的浅蓝撞
+fn row_hover() -> Color32 {
+    theme!((0xEC, 0xEF, 0xF3), (0x34, 0x3B, 0x45))
+}
+/// 下拉菜单底色：比卡片深一档，才能和背后的符号网格区分开
+fn menu_bg() -> Color32 {
+    theme!((0xE7, 0xEC, 0xF3), (0x36, 0x3D, 0x48))
+}
+/// 下拉菜单边框
+fn menu_border() -> Color32 {
+    theme!((0xB9, 0xC4, 0xD2), (0x55, 0x5F, 0x6C))
+}
+/// 下拉菜单里的鼠标悬停行
+fn menu_hover() -> Color32 {
+    theme!((0xD6, 0xDF, 0xEB), (0x45, 0x4E, 0x5A))
+}
+/// 下拉菜单里的已选中行
+fn menu_active_bg() -> Color32 {
+    theme!((0xC9, 0xDC, 0xFB), (0x2B, 0x45, 0x6D))
+}
+/// 页签 / 胶囊的常态字色
+fn idle_c() -> Color32 {
+    theme!((0x44, 0x4A, 0x52), (0xB6, 0xBF, 0xCA))
+}
+/// 单色字符（非彩色 emoji）的字形墨水色，深色模式下要提亮，否则看不见
+fn ink() -> (f32, f32, f32) {
+    if dark() {
+        (0.92, 0.94, 0.96)
+    } else {
+        (0.0, 0.0, 0.0)
+    }
+}
+
+// ---------- 尺寸 ----------
+/// 窗口宽度的下限：标题栏（导航 + 主页 + 两个下拉 + 搜索 + 微调）至少要这么宽
+const MIN_W: f32 = 560.0;
+const H_COLLAPSED: f32 = 54.0;
+const SHADOW: f32 = 6.0;
+const PAD: f32 = 6.0;
+const HEADER_H: f32 = 26.0;
+const FOOTER_H: f32 = 18.0;
+/// 标题栏与网格、网格与页脚之间的间隙
+const HEAD_GAP: f32 = 5.0;
+const FOOT_GAP: f32 = 3.0;
+const CELL: f32 = 40.0;
+const GAP: f32 = 4.0;
+const CHIP_H: f32 = 22.0;
+const CHIP_GAP: f32 = 6.0;
+/// 上下的固定开销：阴影 2×SHADOW + 描边 2 + 内边距 2×PAD + 标题栏 + 间隙 + 页脚
+const FRAME_V: f32 = 2.0 * (SHADOW + 1.0 + PAD) + HEADER_H + HEAD_GAP + FOOTER_H + FOOT_GAP;
+/// 左右的固定开销同 SHADOW/PAD，另留 6 的余量
+const FRAME_H: f32 = 2.0 * (SHADOW + 1.0 + PAD) + 6.0;
+
+/// 列数 → 窗口宽度（格子刚好铺满，13 列时等于原来的 620）
+fn win_w(cols: usize) -> f32 {
+    (FRAME_H + cols as f32 * CELL + (cols as f32 - 1.0) * GAP).max(MIN_W)
+}
+/// 行数 → 窗口高度（6 行时约 365）
+fn win_h(rows: usize) -> f32 {
+    FRAME_V + rows as f32 * CELL + (rows as f32 - 1.0) * GAP
+}
+
+fn main() -> eframe::Result<()> {
+    win::spawn_hotkey_thread();
+    // 先读设置，按行列数算出初始窗口尺寸，免得第一帧再跳一次
+    let set = config::load_settings(&config::locate(config::CONFIG_FILE));
+    let start_size = vec2(
+        win_w(set.cols.clamp(4, 20)),
+        if set.collapsed {
+            H_COLLAPSED
+        } else {
+            win_h(set.rows.clamp(1, 16))
+        },
+    );
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(start_size)
+            .with_min_inner_size([MIN_W, H_COLLAPSED])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_resizable(false)
+            .with_title("WindInput_Symbol"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "WindInput_Symbol",
+        opts,
+        Box::new(|cc| Ok(Box::new(App::new(cc)) as Box<dyn eframe::App>)),
+    )
+}
+
+struct App {
+    cfg: Config,
+    set: Settings,
+    cfg_path: PathBuf,
+    set_path: PathBuf,
+    cfg_err: Option<String>,
+
+    /// 当前是否停在收藏视图（与 home 互斥，home 在收藏时置 false）
+    fav: bool,
+    /// 是否停在主页（最近使用）
+    home: bool,
+    /// 第一个下拉：一级分类。0 = 全部，1.. = 分类下标 + 1
+    cat: usize,
+    query: String,
+    page: usize,
+    /// 打开的下拉：None / Some(0) 一级 / Some(1) 二级
+    dd_open: Option<u8>,
+    dd_scroll: f32,
+    dd_popup: Option<Rect>,
+    dd_cat_r: Rect,
+    dd_sub_r: Rect,
+    dd_home_r: Rect,
+    /// 设置面板是否展开
+    settings_open: bool,
+    /// 设置面板矩形（上一帧，用来判断点外面关闭）
+    settings_r: Rect,
+    /// 正在录制显隐热键
+    hk_armed: bool,
+    /// 符号右键菜单：(弹出位置, 符号, 名称)
+    ctx_menu: Option<(egui::Pos2, String, String)>,
+    /// 右键菜单矩形（上一帧，用于点外面关闭）
+    ctx_r: Rect,
+    /// 网格大小菜单是否展开
+    grid_open: bool,
+    /// 网格大小按钮矩形
+    grid_btn_r: Rect,
+    /// 网格大小菜单矩形（上一帧）
+    grid_menu_r: Rect,
+    /// 本轮“点空白处关下拉”的那一下不要被网格当成点符号
+    swallow_click: bool,
+    collapsed: bool,
+
+    shown: Vec<Entry>,
+    title: String,
+    dirty: bool,
+    all: Vec<Entry>,
+
+    glyphs: Option<glyph::GlyphRenderer>,
+    tex: HashMap<String, egui::TextureHandle>,
+    all_total: usize,
+
+    hwnd: HWND,
+    positioned: bool,
+    target: isize,
+    /// 将接收符号的进程名（底栏中间显示）
+    proc_name: String,
+    /// 目标进程的图标（取不到就 None，底栏只显示名字）
+    proc_icon: Option<egui::TextureHandle>,
+    /// proc_name 对应哪个目标窗口 / 何时取的
+    proc_for: isize,
+    proc_at: Instant,
+    toast: Option<(String, Instant)>,
+    per_page: usize,
+    drag_from: Option<((i32, i32), (i32, i32))>,
+    /// 当前窗口尺寸（逻辑像素）
+    win_size: (f32, f32),
+    /// 改完尺寸后把窗口拉回屏幕内的时刻
+    clamp_at: Option<Instant>,
+    need_save: bool,
+    last_save: Instant,
+    start_at: Instant,
+    /// 上一次套用到 egui 的主题（用于在切换后刷新控件配色）
+    theme_applied: Option<bool>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts(&cc.egui_ctx);
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let cfg_path =
+            config::locate(config::SYMBOL_FILE);
+        let set_path = config::locate(config::CONFIG_FILE);
+        let mut cfg_err = None;
+        let cfg = match config::load_config(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => {
+                cfg_err = Some(e);
+                Config::default()
+            }
+        };
+        let mut set = config::load_settings(&set_path);
+        set.cols = set.cols.clamp(4, 20);
+        set.rows = set.rows.clamp(1, 16);
+        // 主题完全由用户选择，存在 设置.json 的 dark 字段里
+        set_dark(set.dark);
+        // 显隐热键：默认不设，读配置里的组合键
+        win::set_hotkey(win::parse_hotkey(&set.hotkey));
+        let all = cfg.all_entries();
+        let mut app = App {
+            cfg,
+            set,
+            cfg_path,
+            set_path,
+            cfg_err,
+            home: true,
+            fav: false,
+            cat: 1,
+            query: String::new(),
+            page: 0,
+            dd_open: None,
+            dd_scroll: 0.0,
+            dd_popup: None,
+            dd_cat_r: Rect::ZERO,
+            dd_sub_r: Rect::ZERO,
+            dd_home_r: Rect::ZERO,
+            settings_open: false,
+            settings_r: Rect::ZERO,
+            hk_armed: false,
+            ctx_menu: None,
+            ctx_r: Rect::ZERO,
+            grid_open: false,
+            grid_btn_r: Rect::ZERO,
+            grid_menu_r: Rect::ZERO,
+            swallow_click: false,
+            collapsed: false,
+            shown: Vec::new(),
+            title: String::new(),
+            dirty: true,
+            all,
+            glyphs: glyph::GlyphRenderer::new(),
+            tex: HashMap::new(),
+            all_total: 0,
+            hwnd: HWND(std::ptr::null_mut()),
+            positioned: false,
+            target: 0,
+            proc_name: String::new(),
+            proc_icon: None,
+            proc_for: 0,
+            proc_at: Instant::now(),
+            toast: None,
+            per_page: 78,
+            drag_from: None,
+            win_size: (0.0, 0.0),
+            clamp_at: None,
+            need_save: false,
+            last_save: Instant::now(),
+            start_at: Instant::now(),
+            theme_applied: None,
+        };
+        app.all_total = app.cfg.cats.iter().map(|c| c.count).sum();
+        app.home = app.set.home;
+        app.fav = app.set.fav;
+        if app.fav {
+            app.home = false;
+        }
+        app.cat = app.set.cat.min(app.cfg.cats.len());
+        app.collapsed = app.set.collapsed;
+        app
+    }
+
+    // ---------------- 数据 ----------------
+
+    fn rebuild(&mut self) {
+        self.shown.clear();
+        let q = self.query.trim().to_lowercase();
+        if !q.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            for e in &self.all {
+                if !seen.insert(e.sym.clone()) {
+                    continue;
+                }
+                let hay = e.names.join(" ").to_lowercase();
+                if hay.contains(&q) || e.sym.contains(&q) || e.cp.to_lowercase().contains(&q) {
+                    self.shown.push(e.clone());
+                }
+            }
+            self.title = "搜索结果".into();
+        } else if self.fav {
+            let by_sym: HashMap<&str, &Entry> =
+                self.all.iter().map(|e| (e.sym.as_str(), e)).collect();
+            for s in self.set.favs.clone() {
+                if let Some(e) = by_sym.get(s.as_str()) {
+                    self.shown.push((*e).clone());
+                } else if !s.is_empty() {
+                    self.shown.push(Entry {
+                        cp: String::new(),
+                        sym: s.clone(),
+                        names: vec![],
+                    });
+                }
+            }
+            self.title = "收藏夹".into();
+        } else if self.home {
+            let by_sym: HashMap<&str, &Entry> =
+                self.all.iter().map(|e| (e.sym.as_str(), e)).collect();
+            for s in self.set.recent.clone() {
+                if let Some(e) = by_sym.get(s.as_str()) {
+                    self.shown.push((*e).clone());
+                } else if !s.is_empty() {
+                    self.shown.push(Entry {
+                        cp: String::new(),
+                        sym: s.clone(),
+                        names: vec![],
+                    });
+                }
+            }
+            self.title = "常用符号".into();
+        } else if self.cat == 0 {
+            // 一级选了「全部」
+            match self.cur_sub() {
+                0 => {
+                    self.shown = dedup_entries(&self.all);
+                    self.title = "全部符号".into();
+                }
+                k => match self.flat_sub(k) {
+                    Some((c, si)) => {
+                        if let Some(sub) = self.cfg.cats.get(c).and_then(|cc| cc.subs.get(si)) {
+                            self.shown = sub.entries.clone();
+                            self.title = sub.name.clone();
+                        }
+                    }
+                    None => {
+                        self.set.sub_all = 0;
+                        self.shown = dedup_entries(&self.all);
+                        self.title = "全部符号".into();
+                    }
+                },
+            }
+        } else {
+            let k = self.cur_sub();
+            let c = &self.cfg.cats[self.cat - 1];
+            match k {
+                0 => {
+                    for sub in &c.subs {
+                        self.shown.extend(sub.entries.clone());
+                    }
+                    self.title = format!("{} · 全部", c.name);
+                }
+                _ => {
+                    let si = (k - 1).min(c.subs.len().saturating_sub(1));
+                    self.shown = c.subs[si].entries.clone();
+                    self.title = c.subs[si].name.clone();
+                }
+            }
+        }
+        self.dirty = false;
+    }
+
+    // ---------------- 分类选择 ----------------
+
+    /// 第一个下拉的当前显示名
+    fn cat_label(&self) -> String {
+        if self.cat == 0 {
+            "全部".into()
+        } else {
+            self.cfg
+                .cats
+                .get(self.cat - 1)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "全部".into())
+        }
+    }
+
+    /// 第二个下拉的当前选中项（0 = 全部）
+    fn cur_sub(&self) -> usize {
+        if self.cat == 0 {
+            self.set.sub_all
+        } else {
+            *self.set.sub.get(self.cat - 1).unwrap_or(&0)
+        }
+    }
+
+    fn set_cur_sub(&mut self, v: usize) {
+        if self.cat == 0 {
+            self.set.sub_all = v;
+        } else {
+            self.set.set_sub(self.cat - 1, v);
+        }
+    }
+
+    /// 一级选「全部」时，第二个下拉列出全部二级；把 1 基下标还原成 (一级, 二级)
+    fn flat_sub(&self, i: usize) -> Option<(usize, usize)> {
+        if i == 0 {
+            return None;
+        }
+        let mut k = i - 1;
+        for (ci, c) in self.cfg.cats.iter().enumerate() {
+            if k < c.subs.len() {
+                return Some((ci, k));
+            }
+            k -= c.subs.len();
+        }
+        None
+    }
+
+    /// 第二个下拉的当前显示名
+    fn sub_label(&self) -> String {
+        let k = self.cur_sub();
+        if k == 0 {
+            return "全部".into();
+        }
+        let name = if self.cat == 0 {
+            self.flat_sub(k)
+                .and_then(|(c, s)| self.cfg.cats.get(c).and_then(|cc| cc.subs.get(s)))
+                .map(|x| x.name.clone())
+        } else {
+            self.cfg
+                .cats
+                .get(self.cat - 1)
+                .and_then(|c| c.subs.get(k - 1))
+                .map(|x| x.name.clone())
+        };
+        name.unwrap_or_else(|| "全部".into())
+    }
+
+    /// 第一个下拉的候选项（首项固定是「全部」）
+    fn cat_items(&self) -> Vec<String> {
+        let mut v = vec!["全部".to_string()];
+        v.extend(self.cfg.cats.iter().map(|c| c.name.clone()));
+        v
+    }
+
+    /// 第二个下拉的候选项（首项固定是「全部」）
+    fn sub_items(&self) -> Vec<String> {
+        let mut v = vec!["全部".to_string()];
+        if self.cat == 0 {
+            for c in &self.cfg.cats {
+                v.extend(c.subs.iter().map(|x| x.name.clone()));
+            }
+        } else if let Some(c) = self.cfg.cats.get(self.cat - 1) {
+            v.extend(c.subs.iter().map(|x| x.name.clone()));
+        }
+        v
+    }
+
+    fn page_metrics(&self, grid_h: f32, grid_w: f32) -> (usize, usize) {
+        let fit = (((grid_w + GAP) / (CELL + GAP)).floor() as usize).max(4);
+        let cols = self.set.cols.clamp(4, fit);
+        let fit_rows = (((grid_h + GAP) / (CELL + GAP)).floor() as usize).max(1);
+        let rows = self.set.rows.clamp(1, fit_rows);
+        (cols, rows)
+    }
+
+    /// 屏幕（工作区）能容纳的最大列数/行数
+    fn limits(&self, ctx: &egui::Context) -> (usize, usize) {
+        let ppp = ctx.pixels_per_point().max(0.5) as f32;
+        let (w, h) = match win::work_area() {
+            Some(r) => (
+                (r.right - r.left) as f32 / ppp,
+                (r.bottom - r.top) as f32 / ppp,
+            ),
+            None => (1920.0 / ppp, 1080.0 / ppp),
+        };
+        let maxc = (((w - FRAME_H + GAP) / (CELL + GAP)).floor() as usize).clamp(4, 20);
+        let maxr = (((h - FRAME_V + GAP) / (CELL + GAP)).floor() as usize).clamp(1, 16);
+        (maxc, maxr)
+    }
+
+    // ---------------- 绘制辅助 ----------------
+
+    fn paint_shadow(&self, ui: &egui::Ui, panel: Rect) {
+        let p = ui.painter();
+        for i in (1..=9).rev() {
+            let t = i as f32 / 9.0;
+            let grow = t * 9.0;
+            // 深色面板需要更重的投影才看得出悬浮感
+            let base = if dark() { 30.0 } else { 14.0 };
+            let a = (base * (1.0 - t).powi(2)) as u8;
+            let col = if dark() {
+                Color32::from_rgba_unmultiplied(0, 0, 0, a)
+            } else {
+                Color32::from_rgba_unmultiplied(0x20, 0x28, 0x33, a)
+            };
+            p.rect_filled(panel.expand(grow), Rounding::same(12.0 + grow), col);
+        }
+    }
+
+    fn chevron(&self, p: &egui::Painter, c: egui::Pos2, size: f32, left: bool, col: Color32) {
+        let s = if left { -1.0 } else { 1.0 };
+        let a = pos2(c.x - size * 0.28 * s, c.y - size * 0.5);
+        let b = pos2(c.x + size * 0.3 * s, c.y);
+        let d = pos2(c.x - size * 0.28 * s, c.y + size * 0.5);
+        p.line_segment([a, b], Stroke::new(1.4, col));
+        p.line_segment([b, d], Stroke::new(1.4, col));
+    }
+
+    /// 主题切换按钮的图标。浅色模式画月亮（点击进入深色），深色模式画太阳。
+    /// 月亮是用底色“挖”出来的，hole 传按钮当前的实际底色。
+    fn theme_icon(&self, p: &egui::Painter, c: egui::Pos2, col: Color32, hole: Color32) {
+        if dark() {
+            p.circle_stroke(c, 3.3, Stroke::new(1.3, col));
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                let (s, co) = (a.sin(), a.cos());
+                p.line_segment(
+                    [
+                        pos2(c.x + co * 5.5, c.y + s * 5.5),
+                        pos2(c.x + co * 7.2, c.y + s * 7.2),
+                    ],
+                    Stroke::new(1.2, col),
+                );
+            }
+        } else {
+            p.circle_filled(c, 4.7, col);
+            p.circle_filled(pos2(c.x + 2.6, c.y - 1.7), 4.1, hole);
+        }
+    }
+
+    fn tri(&self, p: &egui::Painter, c: egui::Pos2, size: f32, up: bool, col: Color32) {
+        // up=true 时尖头朝上：底边在下、顶点在上
+        let s = if up { 1.0 } else { -1.0 };
+        let pts = vec![
+            pos2(c.x - size, c.y + size * 0.55 * s),
+            pos2(c.x + size, c.y + size * 0.55 * s),
+            pos2(c.x, c.y - size * 0.7 * s),
+        ];
+        p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+    }
+
+    /// 贴图：按需渲染并缓存彩色字形
+    fn glyph_tex(&mut self, ctx: &egui::Context, sym: &str) -> Option<TextureId> {
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let size_px = ((self.set.glyph_px * ppp * 1.7).ceil() as u32).clamp(24, 128);
+        // 主题也算进缓存键：深浅两套墨水色各自一份纹理，切换时不会串色
+        let key = format!("{}@{}@{}", sym, size_px, if dark() { 1 } else { 0 });
+        if let Some(t) = self.tex.get(&key) {
+            return Some(t.id());
+        }
+        let r = self.glyphs.as_mut()?;
+        let bmp = r.render(sym, size_px, ink())?;
+        let n = (bmp.size * bmp.size) as usize;
+        let mut px = Vec::with_capacity(n);
+        for i in 0..n {
+            let b = bmp.bgra[i * 4];
+            let g = bmp.bgra[i * 4 + 1];
+            let rr = bmp.bgra[i * 4 + 2];
+            let a = bmp.bgra[i * 4 + 3];
+            px.push(Color32::from_rgba_premultiplied(rr, g, b, a));
+        }
+        let img = egui::ColorImage {
+            size: [bmp.size as usize, bmp.size as usize],
+            pixels: px,
+        };
+        let h = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
+        let id = h.id();
+        if self.tex.len() > 1500 {
+            self.tex.clear();
+        }
+        self.tex.insert(key, h);
+        Some(id)
+    }
+
+    // ---------------- 界面 ----------------
+
+    /// 无边框窗口拖动：按光标位移直接移动原生窗口
+    fn drag_area(&mut self, ui: &mut egui::Ui, rect: Rect, id: &str) {
+        let r = ui.interact(rect, Id::new(id), Sense::click_and_drag());
+        if r.drag_started() {
+            if let Some(wr) = win::get_rect(self.hwnd) {
+                self.drag_from = Some((win::cursor_pos(), (wr.left, wr.top)));
+            }
+        }
+        if r.dragged() {
+            if let Some((c0, w0)) = self.drag_from {
+                let c1 = win::cursor_pos();
+                win::move_to(self.hwnd, w0.0 + (c1.0 - c0.0), w0.1 + (c1.1 - c0.1));
+            }
+        }
+        if r.drag_stopped() {
+            self.drag_from = None;
+            self.need_save = true;
+        }
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: Rect) {
+        let p = ui.painter().clone();
+        let cy = rect.center().y;
+        let mut x = rect.left();
+
+        // 拖动整条标题栏移动窗口
+        self.drag_area(ui, rect, "hdr-drag");
+
+        // 收藏夹开关：直接用 Emoji 里的红心 ❤️（未收藏时淡化）
+        {
+            let r = Rect::from_center_size(pos2(x + 11.0, cy), vec2(24.0, 22.0));
+            let resp = ui.interact(r, Id::new("hdr-fav"), Sense::click());
+            if resp.hovered() {
+                p.rect_filled(r, Rounding::same(5.0), hover_bg());
+            }
+            let on = self.fav;
+            let alpha = if on {
+                255
+            } else if resp.hovered() {
+                180
+            } else {
+                108
+            };
+            if let Some(tid) = self.glyph_tex(ctx, "❤️") {
+                p.image(
+                    tid,
+                    Rect::from_center_size(r.center(), vec2(17.0, 17.0)),
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+                );
+            }
+            resp.clone().on_hover_text(if on {
+                "收藏夹 · 点击回到常用符号"
+            } else {
+                "常用符号 · 点击查看收藏夹"
+            });
+            if resp.clicked() {
+                self.fav = !on;
+                self.home = on;
+                self.set.fav = self.fav;
+                self.set.home = self.home;
+                if !self.query.is_empty() {
+                    self.query.clear();
+                }
+                self.page = 0;
+                self.dirty = true;
+                self.need_save = true;
+            }
+            x += 26.0;
+        }
+        x += 6.0;
+
+        // 主页 → 下拉菜单（常用符号 / 复位位置 / 深色·浅色 / 设置）
+        {
+            let (h_r, h_clicked) = self.dd_button(
+                ui,
+                x,
+                cy,
+                "dd-home",
+                "主页",
+                self.dd_open == Some(2),
+                56.0,
+            );
+            self.dd_home_r = h_r;
+            if h_clicked {
+                self.dd_open = if self.dd_open == Some(2) { None } else { Some(2) };
+                self.dd_scroll = 0.0;
+            }
+            // 正在常用页时给个下划线提示
+            if self.home {
+                let uy = rect.bottom() - 2.0;
+                p.line_segment(
+                    [
+                        pos2(h_r.center().x - 9.0, uy),
+                        pos2(h_r.center().x + 9.0, uy),
+                    ],
+                    Stroke::new(2.0, blue()),
+                );
+            }
+            x = h_r.right() + 10.0;
+        }
+
+        // 一级分类下拉
+        let cat_lb = self.cat_label();
+        let (cat_r, cat_clicked) =
+            self.dd_button(ui, x, cy, "dd-cat", &cat_lb, self.dd_open == Some(0), 78.0);
+        self.dd_cat_r = cat_r;
+        if cat_clicked {
+            self.dd_open = if self.dd_open == Some(0) { None } else { Some(0) };
+            self.dd_scroll = -1.0;
+        }
+        x = cat_r.right() + 6.0;
+
+        // 二级分类下拉
+        let sub_lb = self.sub_label();
+        let (sub_r, sub_clicked) =
+            self.dd_button(ui, x, cy, "dd-sub", &sub_lb, self.dd_open == Some(1), 108.0);
+        self.dd_sub_r = sub_r;
+        if sub_clicked {
+            self.dd_open = if self.dd_open == Some(1) { None } else { Some(1) };
+            self.dd_scroll = -1.0;
+        }
+        x = sub_r.right() + 10.0;
+
+        // 右侧：关闭 / 折叠 / 列数 / 搜索
+        let close_r = Rect::from_center_size(pos2(rect.right() - 11.0, cy), vec2(22.0, 22.0));
+        let cresp = ui.interact(close_r, Id::new("hdr-close"), Sense::click());
+        p.circle_filled(
+            close_r.center(),
+            11.0,
+            if cresp.hovered() {
+                red()
+            } else {
+                Color32::from_rgb(0xF2, 0x55, 0x55)
+            },
+        );
+        p.text(
+            close_r.center(),
+            Align2::CENTER_CENTER,
+            "×",
+            FontId::proportional(15.0),
+            Color32::WHITE,
+        );
+        if cresp.clicked() {
+            self.save();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        let col_r = Rect::from_center_size(pos2(close_r.left() - 12.0, cy), vec2(18.0, 22.0));
+        let colresp = ui.interact(col_r, Id::new("hdr-collapse"), Sense::click());
+        let ccol = if colresp.hovered() { text_c() } else { dim_c() };
+        if colresp.hovered() {
+            p.rect_filled(col_r, Rounding::same(5.0), hover_bg());
+        }
+        self.tri(
+            &p,
+            pos2(col_r.center().x, col_r.center().y),
+            4.5,
+            !self.collapsed,
+            ccol,
+        );
+        if colresp.clicked() {
+            self.collapsed = !self.collapsed;
+            self.set.collapsed = self.collapsed;
+            self.need_save = true;
+        }
+
+        // 网格大小：只显示 “13 × 6”，点开菜单再调
+        let grp_w = 58.0;
+        let grp_r = Rect::from_center_size(
+            pos2(col_r.left() - 14.0 - grp_w / 2.0, cy),
+            vec2(grp_w, 22.0),
+        );
+        self.grid_btn_r = grp_r;
+        let bresp = ui.interact(grp_r, Id::new("hdr-grid"), Sense::click());
+        let bfill = if self.grid_open {
+            blue_bg()
+        } else if bresp.hovered() {
+            hover_bg()
+        } else {
+            card()
+        };
+        let bstroke = if self.grid_open || bresp.hovered() {
+            blue()
+        } else {
+            border()
+        };
+        p.rect(grp_r, Rounding::same(11.0), bfill, Stroke::new(1.0, bstroke));
+        p.text(
+            grp_r.center(),
+            Align2::CENTER_CENTER,
+            format!("{} × {}", self.set.cols, self.set.rows),
+            FontId::proportional(12.0),
+            if self.grid_open { blue() } else { text_c() },
+        );
+        bresp.clone().on_hover_text("每行列数 × 显示行数");
+        if bresp.clicked() {
+            self.grid_open = !self.grid_open;
+        }
+
+        // 搜索框
+        let sright = grp_r.left() - 8.0;
+        let sleft = (x + 10.0).max(sright - 150.0);
+        if sright - sleft > 60.0 {
+            let sr =
+                Rect::from_center_size(pos2((sleft + sright) / 2.0, cy), vec2(sright - sleft, 24.0));
+            p.rect(sr, Rounding::same(12.0), card(), Stroke::new(1.0, border()));
+            let mag = pos2(sr.left() + 12.0, cy);
+            p.circle_stroke(mag, 4.0, Stroke::new(1.2, dim_c()));
+            p.line_segment(
+                [pos2(mag.x + 3.0, mag.y + 3.0), pos2(mag.x + 6.5, mag.y + 6.5)],
+                Stroke::new(1.2, dim_c()),
+            );
+            let edit_rect = Rect::from_center_size(
+                pos2(sr.center().x + 2.0, cy),
+                vec2(sr.width() - 44.0, 18.0),
+            );
+            let before = self.query.clone();
+            {
+                let q = &mut self.query;
+                ui.allocate_ui_at_rect(edit_rect, |ui| {
+                    ui.add_sized(
+                        edit_rect.size(),
+                        egui::TextEdit::singleline(q)
+                            .id(Id::new("search-edit"))
+                            .frame(false)
+                            .hint_text(egui::RichText::new("搜索符号 / 名称").size(11.5).color(dim_c()))
+                            .font(FontId::proportional(12.0))
+                            .margin(vec2(1.0, 0.0)),
+                    );
+                });
+            }
+            if !self.query.is_empty() {
+                let cr = Rect::from_center_size(pos2(sr.right() - 11.0, cy), vec2(14.0, 14.0));
+                let cresp = ui.interact(cr, Id::new("search-clear"), Sense::click());
+                let cc = if cresp.hovered() { text_c() } else { dim_c() };
+                p.circle_filled(cr.center(), 7.0, if cresp.hovered() { hover_bg() } else { Color32::TRANSPARENT });
+                let d = 3.2;
+                p.line_segment([pos2(cr.center().x - d, cr.center().y - d), pos2(cr.center().x + d, cr.center().y + d)], Stroke::new(1.2, cc));
+                p.line_segment([pos2(cr.center().x + d, cr.center().y - d), pos2(cr.center().x - d, cr.center().y + d)], Stroke::new(1.2, cc));
+                if cresp.clicked() {
+                    self.query.clear();
+                    self.page = 0;
+                    self.dirty = true;
+                }
+            }
+            if before != self.query {
+                self.page = 0;
+                self.dirty = true;
+            }
+        }
+    }
+
+
+    /// 下拉按钮：返回 (按钮矩形, 是否被点击)
+    fn dd_button(
+        &self,
+        ui: &mut egui::Ui,
+        x: f32,
+        cy: f32,
+        id: &str,
+        label: &str,
+        open: bool,
+        maxw: f32,
+    ) -> (Rect, bool) {
+        let p = ui.painter().clone();
+        let font = FontId::proportional(12.5);
+        let full = p
+            .layout_no_wrap(label.to_string(), font.clone(), text_c())
+            .size()
+            .x;
+        let tw = full.min(maxw);
+        let w = tw + 26.0;
+        let r = Rect::from_center_size(pos2(x + w / 2.0, cy), vec2(w, 22.0));
+        let resp = ui.interact(r, Id::new(id), Sense::click());
+        let clicked = resp.clicked();
+        let fill = if open {
+            blue_bg()
+        } else if resp.hovered() {
+            hover_bg()
+        } else {
+            card()
+        };
+        let stroke = if open || resp.hovered() {
+            blue()
+        } else {
+            border()
+        };
+        p.rect(r, Rounding::same(11.0), fill, Stroke::new(1.0, stroke));
+        let shown = fit_label(&p, label, &font, tw);
+        let fitted = shown != label;
+        p.text(
+            pos2(r.left() + 11.0, cy),
+            Align2::LEFT_CENTER,
+            shown,
+            font.clone(),
+            if open { blue() } else { text_c() },
+        );
+        self.tri(
+            &p,
+            pos2(r.right() - 10.0, cy),
+            3.2,
+            false,
+            if open { blue() } else { dim_c() },
+        );
+        if fitted {
+            resp.on_hover_text(label.to_string());
+        }
+        (r, clicked)
+    }
+
+    /// 下拉列表：用独立图层画在网格之上，点击优先给列表。
+    /// multi=true 时按可用空间自动分多列（二级分类最多 67 项，单列要滚很久）
+    fn dd_menu(
+        &mut self,
+        ctx: &egui::Context,
+        btn: Rect,
+        items: &[String],
+        active: usize,
+        bottom: f32,
+        bounds: Rect,
+        multi: bool,
+        seps: &[usize],
+        checks: &[usize],
+    ) -> Option<usize> {
+        let font = FontId::proportional(12.5);
+        let row_h = 22.0;
+        let pad = 6.0;
+        let sep_h = 9.0;
+
+        // 单列宽度：取最长项，夹在 90~150 之间
+        let mut item_w = btn.width().max(90.0);
+        {
+            let probe = egui::Painter::new(
+                ctx.clone(),
+                egui::LayerId::background(),
+                Rect::EVERYTHING,
+            );
+            for it in items {
+                let tw = probe
+                    .layout_no_wrap(it.clone(), font.clone(), text_c())
+                    .size()
+                    .x;
+                item_w = item_w.max(tw + 30.0);
+            }
+        }
+        let item_w = item_w.min(150.0);
+
+        let avail = (bottom - btn.bottom() - 8.0).max(row_h + pad * 2.0);
+        // 高度对齐到整行，避免出现被切掉一半的末行
+        let max_rows = (((avail - pad * 2.0) / row_h).floor() as usize).max(1);
+
+        // 列数：先按“尽量不滚动”算出需要几列，再受可用宽度限制
+        let cols = if !multi || items.len() <= max_rows {
+            1
+        } else {
+            let need = (items.len() + max_rows - 1) / max_rows;
+            let room = ((bounds.width() - 40.0) / (item_w + 2.0)).floor() as usize;
+            need.min(room.max(1)).min(5)
+        };
+        let rows_total = (items.len() + cols - 1) / cols;
+        // 每一行的 y 偏移（行与行之间可以插一条分隔线）
+        let mut line_y = vec![0.0f32; rows_total.max(1)];
+        let mut acc = 0.0f32;
+        for r in 0..rows_total {
+            line_y[r] = acc;
+            acc += row_h;
+            if cols == 1 && seps.contains(&r) {
+                acc += sep_h;
+            }
+        }
+        let total_h = acc;
+        let body = total_h.min((avail - pad * 2.0).max(row_h));
+        let h = body + pad * 2.0;
+        let w = cols as f32 * item_w + 8.0;
+        let max_scroll = (total_h - body).max(0.0);
+        // dd_scroll < 0 表示“刚打开”，把当前选中项滚到中间
+        let mut scroll = if self.dd_scroll < 0.0 {
+            (line_y[(active / cols).min(rows_total.saturating_sub(1))] - body * 0.5 + row_h * 0.5)
+                .clamp(0.0, max_scroll)
+        } else {
+            self.dd_scroll.clamp(0.0, max_scroll)
+        };
+        // 左对齐到按钮，但别越出面板
+        let mut x = btn.left();
+        if x + w > bounds.right() - 8.0 {
+            x = bounds.right() - 8.0 - w;
+        }
+        x = x.max(bounds.left() + 8.0);
+        let pos = pos2(x, btn.bottom() + 5.0);
+
+        let mut picked: Option<usize> = None;
+        let mut rect_out = Rect::from_min_size(pos, vec2(w, h));
+
+        egui::Area::new(Id::new("dd-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                rect_out = rect;
+                let p = ui.painter().clone();
+                // 阴影 + 卡片
+                p.rect_filled(
+                    rect.expand(3.0),
+                    Rounding::same(11.0),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, if dark() { 90 } else { 52 }),
+                );
+                p.rect(
+                    rect,
+                    Rounding::same(8.0),
+                    menu_bg(),
+                    Stroke::new(1.0, menu_border()),
+                );
+
+                let ptr = ui.input(|i| i.pointer.hover_pos()).unwrap_or(pos2(-1.0, -1.0));
+                if max_scroll > 0.0 && rect.contains(ptr) {
+                    let dy = ui.input(|i| i.raw_scroll_delta.y);
+                    scroll = (scroll - dy * 0.8).clamp(0.0, max_scroll);
+                }
+
+                let clip = p.with_clip_rect(rect.shrink(1.0));
+                let y0 = rect.top() + pad - scroll;
+                for (i, name) in items.iter().enumerate() {
+                    let (r, c) = (i / cols, i % cols);
+                    let rr = Rect::from_min_size(
+                        pos2(rect.left() + 4.0 + c as f32 * item_w, y0 + line_y[r]),
+                        vec2(item_w - 4.0, row_h),
+                    );
+                    // 行尾分隔线
+                    if cols == 1 && seps.contains(&r) {
+                        let sy = y0 + line_y[r] + row_h + sep_h * 0.5;
+                        if sy > rect.top() + 2.0 && sy < rect.bottom() - 2.0 {
+                            clip.line_segment(
+                                [
+                                    pos2(rect.left() + 8.0, sy),
+                                    pos2(rect.right() - 8.0, sy),
+                                ],
+                                Stroke::new(1.0, menu_border()),
+                            );
+                        }
+                    }
+                    if rr.bottom() < rect.top() + 2.0 || rr.top() > rect.bottom() - 2.0 {
+                        continue;
+                    }
+                    let resp = ui.interact(rr, Id::new(("dd-row", i)), Sense::click());
+                    let on = i == active;
+                    if on {
+                        clip.rect_filled(rr, Rounding::same(6.0), menu_active_bg());
+                    } else if resp.hovered() {
+                        clip.rect_filled(rr, Rounding::same(6.0), menu_hover());
+                    }
+                    let shown = fit_label(&p, name, &font, item_w - 30.0);
+                    clip.text(
+                        pos2(rr.left() + 8.0, rr.center().y),
+                        Align2::LEFT_CENTER,
+                        shown,
+                        font.clone(),
+                        if on { blue() } else { text_c() },
+                    );
+                    // 勾选标记（用矢量画，别指望字体里有 ✓）
+                    if checks.contains(&i) {
+                        let cx = rr.right() - 11.0;
+                        let cy = rr.center().y;
+                        let st = Stroke::new(1.6, blue());
+                        clip.line_segment([pos2(cx - 4.5, cy), pos2(cx - 1.0, cy + 3.5)], st);
+                        clip.line_segment([pos2(cx - 1.0, cy + 3.5), pos2(cx + 5.0, cy - 4.0)], st);
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        picked = Some(i);
+                    }
+                }
+                // 滚动条（贴右侧内缩，避免和卡片边框混成一条线）
+                if max_scroll > 0.0 {
+                    let track_top = rect.top() + pad;
+                    let track_h = h - pad * 2.0;
+                    let bar_h = (track_h * (body / total_h)).max(16.0);
+                    let t = (scroll / max_scroll).clamp(0.0, 1.0);
+                    let y = track_top + t * (track_h - bar_h);
+                    p.rect_filled(
+                        Rect::from_min_size(pos2(rect.right() - 7.0, y), vec2(3.0, bar_h)),
+                        Rounding::same(1.5),
+                        dim_c().gamma_multiply(0.8),
+                    );
+                }
+            });
+
+        self.dd_scroll = scroll;
+        self.dd_popup = Some(rect_out);
+        picked
+    }
+
+    /// 设置面板：行列数、符号大小、打开目录 / 配置文件
+    fn settings_panel(&mut self, ctx: &egui::Context, inner: Rect) {
+        let w = 250.0;
+        let h = 184.0;
+        // 贴在左侧，和“主页”按钮上下对齐
+        let mut pos = pos2(self.dd_home_r.left().max(inner.left()), inner.top() + HEADER_H + 4.0);
+        if pos.y + h > inner.bottom() {
+            pos.y = (inner.bottom() - h).max(inner.top());
+        }
+
+        let mut close = false;
+        let mut act: Option<u8> = None;
+        let mut d_cols = 0;
+        let mut d_rows = 0;
+        let mut d_px = 0.0f32;
+        let (maxc, maxr) = self.limits(ctx);
+        let (cols, rows, px) = (self.set.cols, self.set.rows, self.set.glyph_px);
+        let mut out = Rect::ZERO;
+
+        egui::Area::new(Id::new("settings-pop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                out = rect;
+                let p = ui.painter().clone();
+                p.rect_filled(
+                    rect.expand(3.0),
+                    Rounding::same(11.0),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, if dark() { 90 } else { 52 }),
+                );
+                p.rect(
+                    rect,
+                    Rounding::same(10.0),
+                    menu_bg(),
+                    Stroke::new(1.0, menu_border()),
+                );
+
+                p.text(
+                    pos2(rect.left() + 14.0, rect.top() + 19.0),
+                    Align2::LEFT_CENTER,
+                    "设置",
+                    FontId::proportional(13.5),
+                    text_c(),
+                );
+                let cr = Rect::from_center_size(
+                    pos2(rect.right() - 18.0, rect.top() + 19.0),
+                    vec2(20.0, 20.0),
+                );
+                let cresp = ui.interact(cr, Id::new("set-close"), Sense::click());
+                if cresp.hovered() {
+                    p.rect_filled(cr, Rounding::same(5.0), menu_hover());
+                }
+                p.text(
+                    cr.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    FontId::proportional(14.0),
+                    if cresp.hovered() { text_c() } else { dim_c() },
+                );
+                if cresp.clicked() {
+                    close = true;
+                }
+
+                let l = rect.left() + 14.0;
+                let rgt = rect.right() - 12.0;
+                // 标题下的分隔线
+                p.line_segment(
+                    [pos2(l - 4.0, rect.top() + 32.0), pos2(rgt + 2.0, rect.top() + 32.0)],
+                    Stroke::new(1.0, menu_border()),
+                );
+                let mut y = rect.top() + 40.0;
+                let rowsdata = [
+                    ("每行列数", "s-cols", format!("{}", cols)),
+                    ("显示行数", "s-rows", format!("{}", rows)),
+                    ("符号大小", "s-px", format!("{}", px.round() as i32)),
+                ];
+                for (label, id, val) in rowsdata.iter() {
+                    let rr = Rect::from_min_max(pos2(l, y), pos2(rgt, y + 24.0));
+                    let d = stepper_row(ui, rr, id, label, val);
+                    if d != 0 {
+                        match *id {
+                            "s-cols" => d_cols = d,
+                            "s-rows" => d_rows = d,
+                            _ => d_px = if d > 0 { 2.0 } else { -2.0 },
+                        }
+                    }
+                    y += 26.0;
+                }
+
+                // 显隐热键：点一下进入录制，按下组合键即生效
+                {
+                    let rr = Rect::from_min_max(pos2(l, y), pos2(rgt, y + 24.0));
+                    p.text(
+                        pos2(rr.left(), rr.center().y),
+                        Align2::LEFT_CENTER,
+                        "显隐热键",
+                        FontId::proportional(12.5),
+                        text_c(),
+                    );
+                    let vr = Rect::from_min_max(pos2(l + 72.0, y + 1.0), pos2(rgt, y + 23.0));
+                    let resp = ui.interact(vr, Id::new("s-hk"), Sense::click());
+                    p.rect(
+                        vr,
+                        Rounding::same(6.0),
+                        if resp.hovered() { menu_hover() } else { card() },
+                        Stroke::new(1.0, menu_border()),
+                    );
+                    let txt = if self.hk_armed {
+                        "按下组合键…".to_string()
+                    } else if self.set.hotkey.is_empty() {
+                        "未设置".to_string()
+                    } else {
+                        self.set.hotkey.clone()
+                    };
+                    let col = if self.hk_armed {
+                        blue()
+                    } else if self.set.hotkey.is_empty() {
+                        idle_c()
+                    } else {
+                        text_c()
+                    };
+                    let shown = fit_label(&p, &txt, &FontId::proportional(11.5), vr.width() - 30.0);
+                    p.text(
+                        pos2(vr.center().x - 5.0, vr.center().y),
+                        Align2::CENTER_CENTER,
+                        shown,
+                        FontId::proportional(11.5),
+                        col,
+                    );
+                    if !self.set.hotkey.is_empty() && !self.hk_armed {
+                        let xr = Rect::from_center_size(
+                            pos2(vr.right() - 11.0, vr.center().y),
+                            vec2(16.0, 16.0),
+                        );
+                        let xresp = ui.interact(xr, Id::new("s-hk-clear"), Sense::click());
+                        let xc = if xresp.hovered() { red() } else { dim_c() };
+                        let d = 3.0;
+                        p.line_segment(
+                            [
+                                pos2(xr.center().x - d, xr.center().y - d),
+                                pos2(xr.center().x + d, xr.center().y + d),
+                            ],
+                            Stroke::new(1.2, xc),
+                        );
+                        p.line_segment(
+                            [
+                                pos2(xr.center().x + d, xr.center().y - d),
+                                pos2(xr.center().x - d, xr.center().y + d),
+                            ],
+                            Stroke::new(1.2, xc),
+                        );
+                        if xresp.clicked() {
+                            self.set.hotkey.clear();
+                            win::set_hotkey(None);
+                            self.hk_armed = false;
+                            self.need_save = true;
+                        }
+                    } else if resp.clicked() {
+                        self.hk_armed = !self.hk_armed;
+                    }
+                    y += 26.0;
+                }
+
+                // 第二个分隔线 + 最下面一排：程序目录 / 配置文件 / 符号文件
+                p.line_segment(
+                    [pos2(l - 4.0, y + 4.0), pos2(rgt + 2.0, y + 4.0)],
+                    Stroke::new(1.0, menu_border()),
+                );
+                y += 10.0;
+                let bw = (rgt - l - 12.0) / 3.0;
+                let names = ["程序目录", "配置文件", "符号文件"];
+                let ids = ["s-dir", "s-cfg", "s-sym"];
+                for i in 0..3 {
+                    let br =
+                        Rect::from_min_size(pos2(l + i as f32 * (bw + 6.0), y), vec2(bw, 24.0));
+                    if pop_btn(ui, br, ids[i], names[i]) {
+                        act = Some(i as u8);
+                    }
+                }
+            });
+
+        self.settings_r = out;
+
+        if d_cols != 0 {
+            let v = (self.set.cols as i32 + d_cols).clamp(4, maxc as i32) as usize;
+            if v != self.set.cols {
+                self.set.cols = v;
+                self.page = 0;
+                self.need_save = true;
+            }
+        }
+        if d_rows != 0 {
+            let v = (self.set.rows as i32 + d_rows).clamp(1, maxr as i32) as usize;
+            if v != self.set.rows {
+                self.set.rows = v;
+                self.page = 0;
+                self.need_save = true;
+            }
+        }
+        if d_px != 0.0 {
+            let v = (self.set.glyph_px + d_px).clamp(14.0, 40.0);
+            if (v - self.set.glyph_px).abs() > 0.1 {
+                self.set.glyph_px = v;
+                self.tex.clear();
+                self.need_save = true;
+            }
+        }
+        match act {
+            Some(0) => {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(config::exe_dir())
+                    .spawn();
+            }
+            Some(1) => {
+                let _ = std::process::Command::new("notepad.exe")
+                    .arg(&self.set_path)
+                    .spawn();
+            }
+            Some(2) => {
+                let _ = std::process::Command::new("notepad.exe")
+                    .arg(&self.cfg_path)
+                    .spawn();
+            }
+            _ => {}
+        }
+        if close {
+            self.settings_open = false;
+        }
+    }
+
+    /// 网格大小菜单：点标题栏的 “13 × 6” 弹出，边点边生效
+    fn grid_menu(&mut self, ctx: &egui::Context, inner: Rect) {
+        let w = 160.0;
+        let h = 72.0;
+        let mut pos = pos2(self.grid_btn_r.right() - w, self.grid_btn_r.bottom() + 5.0);
+        pos.x = pos.x.max(inner.left() + 4.0);
+        if pos.y + h > inner.bottom() - 2.0 {
+            pos.y = (inner.bottom() - h - 2.0).max(inner.top() + 2.0);
+        }
+
+        let (maxc, maxr) = self.limits(ctx);
+        let (cols, rows) = (self.set.cols, self.set.rows);
+        let mut d_cols = 0;
+        let mut d_rows = 0;
+        let mut out = Rect::ZERO;
+
+        egui::Area::new(Id::new("grid-pop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                out = rect;
+                let p = ui.painter().clone();
+                p.rect_filled(
+                    rect.expand(3.0),
+                    Rounding::same(11.0),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, if dark() { 90 } else { 52 }),
+                );
+                p.rect(
+                    rect,
+                    Rounding::same(10.0),
+                    menu_bg(),
+                    Stroke::new(1.0, menu_border()),
+                );
+                let l = rect.left() + 14.0;
+                let rgt = rect.right() - 12.0;
+                let mut y = rect.top() + 12.0;
+                for (label, id, val) in [
+                    ("列数", "g-cols", format!("{}", cols)),
+                    ("行数", "g-rows", format!("{}", rows)),
+                ] {
+                    let rr = Rect::from_min_max(pos2(l, y), pos2(rgt, y + 24.0));
+                    let d = stepper_row(ui, rr, id, label, &val);
+                    if d != 0 {
+                        if id == "g-cols" {
+                            d_cols = d;
+                        } else {
+                            d_rows = d;
+                        }
+                    }
+                    y += 26.0;
+                }
+            });
+
+        self.grid_menu_r = out;
+
+        if d_cols != 0 {
+            let v = (self.set.cols as i32 + d_cols).clamp(4, maxc as i32) as usize;
+            if v != self.set.cols {
+                self.set.cols = v;
+                self.page = 0;
+                self.need_save = true;
+            }
+        }
+        if d_rows != 0 {
+            let v = (self.set.rows as i32 + d_rows).clamp(1, maxr as i32) as usize;
+            if v != self.set.rows {
+                self.set.rows = v;
+                self.page = 0;
+                self.need_save = true;
+            }
+        }
+    }
+
+    /// 符号右键菜单：复制 / 收藏（已收藏则显示「取消收藏」）
+    fn symbol_menu(&mut self, ctx: &egui::Context, inner: Rect) {
+        let Some((at, sym, name)) = self.ctx_menu.clone() else {
+            return;
+        };
+        let w = 116.0;
+        let row_h = 26.0;
+        let h = 10.0 + row_h * 2.0;
+        let mut pos = at;
+        if pos.x + w > inner.right() - 6.0 {
+            pos.x = inner.right() - 6.0 - w;
+        }
+        if pos.y + h > inner.bottom() - 4.0 {
+            pos.y = inner.bottom() - 4.0 - h;
+        }
+        pos.x = pos.x.max(inner.left() + 6.0);
+        pos.y = pos.y.max(inner.top() + 6.0);
+
+        let fav = self.set.is_fav(&sym);
+        let labels = [
+            "发送到剪贴板",
+            if fav { "取消收藏" } else { "添加到收藏夹" },
+        ];
+        let mut act: Option<u8> = None;
+        let mut out = Rect::ZERO;
+
+        egui::Area::new(Id::new("sym-ctx"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                out = rect;
+                let p = ui.painter().clone();
+                p.rect_filled(
+                    rect.expand(3.0),
+                    Rounding::same(11.0),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, if dark() { 90 } else { 52 }),
+                );
+                p.rect(
+                    rect,
+                    Rounding::same(8.0),
+                    menu_bg(),
+                    Stroke::new(1.0, menu_border()),
+                );
+                for (i, lb) in labels.iter().enumerate() {
+                    let rr = Rect::from_min_size(
+                        pos2(rect.left() + 4.0, rect.top() + 5.0 + i as f32 * row_h),
+                        vec2(w - 8.0, row_h),
+                    );
+                    let resp = ui.interact(rr, Id::new(("ctx-row", i)), Sense::click());
+                    if resp.hovered() {
+                        p.rect_filled(rr, Rounding::same(6.0), menu_hover());
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    p.text(
+                        pos2(rr.left() + 9.0, rr.center().y),
+                        Align2::LEFT_CENTER,
+                        *lb,
+                        FontId::proportional(12.5),
+                        text_c(),
+                    );
+                    if resp.clicked() {
+                        act = Some(i as u8);
+                    }
+                }
+            });
+
+        self.ctx_r = out;
+
+        match act {
+            Some(0) => {
+                win::set_clipboard(&sym);
+                self.toast = Some((format!("已复制 {}", sym), Instant::now()));
+                self.ctx_menu = None;
+            }
+            Some(1) => {
+                let now = self.set.toggle_fav(&sym);
+                if self.fav && !now {
+                    // 在收藏夹里取消收藏，立刻从列表里消失
+                    self.dirty = true;
+                }
+                self.toast = Some((
+                    if now {
+                        format!("已收藏 {}", sym)
+                    } else {
+                        format!("已取消收藏 {}", sym)
+                    },
+                    Instant::now(),
+                ));
+                self.ctx_menu = None;
+                self.need_save = true;
+            }
+            _ => {}
+        }
+        let _ = name;
+    }
+
+    fn grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, area: Rect) {
+        let (cols, rows) = self.page_metrics(area.height(), area.width());
+        let per_page = (cols * rows).max(1);
+        self.per_page = per_page;
+        let n = self.shown.len();
+        let pages = ((n + per_page - 1) / per_page).max(1);
+        if self.page >= pages {
+            self.page = pages - 1;
+        }
+        let start = self.page * per_page;
+        let end = ((self.page + 1) * per_page).min(n);
+        let total_w = cols as f32 * CELL + (cols as f32 - 1.0) * GAP;
+        let left = area.center().x - total_w / 2.0;
+        let p = ui.painter().clone();
+
+        if n == 0 {
+            p.text(
+                area.center(),
+                Align2::CENTER_CENTER,
+                if self.query.trim().is_empty() {
+                    if self.fav {
+                        "右击符号 → 收藏，就会出现在这里"
+                    } else if self.home {
+                        "点过的符号会留在这里"
+                    } else {
+                        "没有匹配的符号"
+                    }
+                } else {
+                    "没有匹配的符号"
+                },
+                FontId::proportional(12.5),
+                dim_c(),
+            );
+            return;
+        }
+
+        let mut clicked: Option<String> = None;
+        let mut ctx_hit: Option<(egui::Pos2, String, String)> = None;
+        for idx in start..end {
+            let k = idx - start;
+            let cx = k % cols;
+            let cy = k / cols;
+            let r = Rect::from_min_size(
+                pos2(
+                    left + cx as f32 * (CELL + GAP),
+                    area.top() + cy as f32 * (CELL + GAP),
+                ),
+                vec2(CELL, CELL),
+            );
+            if r.bottom() > area.bottom() + 1.0 {
+                break;
+            }
+            let resp = ui.interact(
+                r,
+                Id::new(("sym", self.cat, self.cur_sub(), self.page, self.set.cols, idx)),
+                Sense::click(),
+            );
+            let e_name = self.shown[idx].first_name().to_owned();
+            let sym = self.shown[idx].sym.clone();
+            let fill = if resp.hovered() { hover_bg() } else { card() };
+            let stroke = if resp.hovered() { blue() } else { border() };
+            p.rect(r, Rounding::same(8.0), fill, Stroke::new(1.0, stroke));
+            let g = Rect::from_center_size(r.center(), vec2(self.set.glyph_px, self.set.glyph_px));
+            match self.glyph_tex(ctx, &sym) {
+                Some(tid) => {
+                    p.image(
+                        tid,
+                        g,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                None => {
+                    p.text(
+                        g.center(),
+                        Align2::CENTER_CENTER,
+                        &sym,
+                        FontId::proportional(18.0),
+                        text_c(),
+                    );
+                }
+            }
+            if resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if !e_name.is_empty() {
+                // 悬停提示：第一行 Unicode 码位，下面是前几个名称（别名太多会撑爆提示框）
+                let mut nm: Vec<&str> = Vec::new();
+                for n in self.shown[idx].names.iter().take(3) {
+                    if !n.contains(" / ") {
+                        nm.push(n.as_str());
+                    }
+                }
+                let mut hint = format!("{}\n{}", self.shown[idx].cp, nm.join(" / "));
+                if self.set.is_fav(&sym) {
+                    hint.push_str("\n已收藏");
+                }
+                resp.clone().on_hover_text(hint);
+            }
+            if resp.secondary_clicked() {
+                // 右击：在光标处弹「复制 / 收藏」
+                let at = resp.interact_pointer_pos().unwrap_or(r.center());
+                ctx_hit = Some((at, sym.clone(), e_name.clone()));
+            }
+            // 双击发送（默认）还是单击发送，由主页菜单里的「双击发送」决定
+            let fire = if self.set.dbl {
+                resp.double_clicked()
+            } else {
+                resp.clicked()
+            };
+            if fire {
+                clicked = Some(sym);
+            }
+        }
+        if ctx_hit.is_some() {
+            self.ctx_menu = ctx_hit;
+        }
+        if let Some(s) = clicked {
+            if !self.swallow_click {
+                self.insert(ctx, &s);
+            }
+        }
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, rect: Rect) {
+        let p = ui.painter().clone();
+        let cy = rect.center().y;
+        let font = FontId::proportional(11.0);
+        let pages = self.pages();
+        let pager = format!("{} / {}", self.page + 1, pages);
+
+        // 左下角：‹ 页码 ›
+        let mut x = rect.left();
+        for left in [true, false] {
+            if !left {
+                // 页码夹在两个箭头之间
+                let tw = p
+                    .layout_no_wrap(pager.clone(), font.clone(), text_c())
+                    .size()
+                    .x;
+                p.text(
+                    pos2(x + 1.0, cy),
+                    Align2::LEFT_CENTER,
+                    &pager,
+                    font.clone(),
+                    dim_c(),
+                );
+                x += tw + 3.0;
+            }
+            let r = Rect::from_center_size(pos2(x + 8.0, cy), vec2(16.0, 16.0));
+            let resp = ui.interact(r, Id::new(("ft-nav", left)), Sense::click());
+            if resp.hovered() {
+                p.rect_filled(r, Rounding::same(4.0), hover_bg());
+            }
+            self.chevron(
+                &p,
+                r.center(),
+                6.5,
+                left,
+                if resp.hovered() { text_c() } else { dim_c() },
+            );
+            if resp.clicked() {
+                self.turn_page(if left { -1 } else { 1 });
+            }
+            x += 18.0;
+        }
+
+        // 中间：将要接收符号的进程名（有图标就在前面放一枚）
+        let label = if self.proc_name.is_empty() {
+            "未捕获目标窗口".to_string()
+        } else {
+            self.proc_name.clone()
+        };
+        let maxw = rect.width() * 0.5;
+        let shown = fit_label(&p, &label, &font, maxw);
+        let tw = p
+            .layout_no_wrap(shown.clone(), font.clone(), text_c())
+            .size()
+            .x;
+        let icon_w = if self.proc_icon.is_some() { 19.0 } else { 0.0 };
+        let start = rect.center().x - (tw + icon_w) / 2.0;
+        if let Some(t) = &self.proc_icon {
+            let ir = Rect::from_center_size(pos2(start + 7.5, cy), vec2(15.0, 15.0));
+            p.image(
+                t.id(),
+                ir,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        p.text(
+            pos2(start + icon_w, cy),
+            Align2::LEFT_CENTER,
+            shown,
+            font.clone(),
+            if self.proc_name.is_empty() {
+                idle_c()
+            } else {
+                dim_c()
+            },
+        );
+
+        let right_txt = match &self.toast {
+            Some((t, at)) if at.elapsed() < Duration::from_millis(1100) => t.clone(),
+            _ => format!("{} - {}", self.shown.len(), self.title),
+        };
+        p.text(
+            pos2(rect.right(), cy),
+            Align2::RIGHT_CENTER,
+            right_txt,
+            font,
+            dim_c(),
+        );
+    }
+
+    fn pages(&self) -> usize {
+        let per = self.per_page.max(1);
+        ((self.shown.len() + per - 1) / per).max(1)
+    }
+
+    fn turn_page(&mut self, delta: i32) {
+        let page = self.page as i32 + delta;
+        if page >= 0 {
+            self.page = page as usize;
+        }
+    }
+
+    // ---------------- 输入 ----------------
+
+    fn insert(&mut self, ctx: &egui::Context, sym: &str) {
+        self.set.push_recent(sym);
+        let me = self.hwnd.0 as isize;
+        let mut sent = false;
+        if self.target != 0 && self.target != me {
+            let h = HWND(self.target as *mut _);
+            win::force_foreground(h);
+            std::thread::sleep(Duration::from_millis(28));
+            sent = win::send_unicode(sym);
+        }
+        if sent {
+            // 命中目标窗口；开了“剪贴板”就再写一份到系统剪贴板
+            if self.set.clipboard {
+                win::set_clipboard(sym);
+                self.toast = Some((format!("已输入 {} · 已复制到剪贴板", sym), Instant::now()));
+            } else {
+                self.toast = Some((format!("已输入 {}", sym), Instant::now()));
+            }
+        } else {
+            win::set_clipboard(sym);
+            let _ = ctx;
+            self.toast = Some((format!("已复制 {}", sym), Instant::now()));
+        }
+        self.dirty = true;
+        self.need_save = true;
+    }
+
+    fn save(&mut self) {
+        if let Some(r) = win::get_rect(self.hwnd) {
+            self.set.pos = Some([r.left, r.top]);
+        }
+        config::save_settings(&self.set_path, &self.set);
+    }
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 定时唤醒：窗口隐藏时也要靠它轮询全局热键
+        ctx.request_repaint_after(Duration::from_millis(90));
+
+        // 主题变了就刷新 egui 自带控件（搜索框、提示气泡）的配色
+        if self.theme_applied != Some(dark()) {
+            self.theme_applied = Some(dark());
+            apply_visuals(ctx, dark());
+        }
+
+        if !win::hwnd_valid() {
+            if let Some(h) = win::find_self("WindInput_Symbol") {
+                self.hwnd = h;
+            }
+        }
+        if win::hwnd_valid() && !self.positioned {
+            self.positioned = true;
+            let ppp = ctx.pixels_per_point();
+            let ww = (win_w(self.set.cols.clamp(4, 20)) * ppp) as i32;
+            let hh = ((if self.collapsed {
+                H_COLLAPSED
+            } else {
+                win_h(self.set.rows.max(1))
+            }) * ppp) as i32;
+            match self.set.pos {
+                Some([x, y]) => {
+                    let ok = match win::work_area() {
+                        Some(w) => {
+                            x > w.left - 40
+                                && y > w.top - 20
+                                && x < w.right - 120
+                                && y < w.bottom - 60
+                        }
+                        None => true,
+                    };
+                    if ok {
+                        win::move_to(self.hwnd, x, y);
+                        win::clamp_work_area(self.hwnd);
+                    } else {
+                        win::place_bottom_right(self.hwnd, ww, hh, (20.0 * ppp) as i32);
+                    }
+                }
+                None => win::place_bottom_right(self.hwnd, ww, hh, (20.0 * ppp) as i32),
+            }
+        }
+
+        if win::hwnd_valid() {
+            // 让热键线程的“当前是否显示”与真实窗口状态一致（例如用户从任务栏最小化了）
+            win::VISIBLE.store(win::is_shown(self.hwnd), std::sync::atomic::Ordering::Relaxed);
+        }
+
+        // 记录外部目标窗口（自己在最前时不更新）
+        let fg = win::foreground();
+        if !fg.0.is_null() && fg.0 as isize != self.hwnd.0 as isize {
+            self.target = fg.0 as isize;
+        }
+        // 目标进程名：换了目标或过了一秒就重新取一次
+        if self.target != self.proc_for {
+            self.proc_for = self.target;
+            self.proc_at = Instant::now();
+            self.proc_name = if self.target != 0 {
+                win::process_name(HWND(self.target as *mut _))
+            } else {
+                String::new()
+            };
+            // 换了目标才重新取图标（取不到就不显示，底栏只放名字）
+            self.proc_icon = None;
+            if self.target != 0 {
+                let h = HWND(self.target as *mut _);
+                if let Some((w, hh, px)) = win::file_icon(&win::process_path(h)) {
+                    if w > 0 && hh > 0 && px.len() >= w * hh * 4 {
+                        let pixels = px
+                            .chunks_exact(4)
+                            .map(|c| {
+                                Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+                            })
+                            .collect::<Vec<_>>();
+                        let img = egui::ColorImage {
+                            size: [w, hh],
+                            pixels,
+                        };
+                        self.proc_icon = Some(ctx.load_texture(
+                            format!("procid-{}", self.target),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+            }
+        } else if self.proc_at.elapsed() > Duration::from_secs(1) {
+            self.proc_at = Instant::now();
+            if self.target != 0 {
+                self.proc_name = win::process_name(HWND(self.target as *mut _));
+            }
+        }
+
+        if win::HOTKEY_HIT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            win::toggle();
+            if win::VISIBLE.load(std::sync::atomic::Ordering::Relaxed) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+
+        // 录制显隐热键：用 egui 的按键事件（比轮询物理键可靠）
+        if self.hk_armed {
+            let evs = ctx.input(|i| i.events.clone());
+            for e in evs {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = e
+                {
+                    if key == egui::Key::Escape {
+                        self.hk_armed = false;
+                        break;
+                    }
+                    let Some(vk) = key_to_vk(key) else { continue };
+                    if !(modifiers.ctrl || modifiers.alt || modifiers.shift) {
+                        continue; // 必须带修饰键
+                    }
+                    let hk = win::Hotkey {
+                        ctrl: modifiers.ctrl,
+                        alt: modifiers.alt,
+                        shift: modifiers.shift,
+                        win: false,
+                        vk,
+                    };
+                    self.set.hotkey = win::hotkey_to_string(Some(hk));
+                    win::set_hotkey(Some(hk));
+                    self.hk_armed = false;
+                    self.need_save = true;
+                    ctx.request_repaint();
+                    break;
+                }
+            }
+        }
+
+        // Esc：有关着的东西先关（下拉/右键菜单/设置面板），都没有就退出程序。
+        // 隐藏面板走显隐热键或主页菜单；录制热键时 Esc 只取消录制，不往下走。
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !self.hk_armed {
+            if self.dd_open.take().is_some() {
+                self.dd_popup = None;
+            } else if self.ctx_menu.take().is_some() {
+                self.ctx_r = Rect::ZERO;
+            } else if self.settings_open {
+                self.settings_open = false;
+            } else {
+                self.save();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+
+        // 1 / 2 / 3：打开主页菜单、一级分类、二级分类（搜索框有焦点时不抢键）
+        let editing = ctx.memory(|m| m.focused().is_some());
+        if !editing && !self.hk_armed && !self.collapsed {
+            for (key, which) in [
+                (egui::Key::Num1, 2u8),
+                (egui::Key::Num2, 0u8),
+                (egui::Key::Num3, 1u8),
+            ] {
+                if ctx.input(|i| i.key_pressed(key)) {
+                    self.dd_open = if self.dd_open == Some(which) {
+                        None
+                    } else {
+                        Some(which)
+                    };
+                    // 一级 / 二级菜单打开时把选中项滚到中间，主页菜单从头显示
+                    self.dd_scroll = if which == 2 { 0.0 } else { -1.0 };
+                    if self.settings_open {
+                        self.settings_open = false;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        // 点下拉与按钮之外 → 关闭下拉（用上一帧的矩形，够用）
+        if self.dd_open.is_some() && ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                let inside = self
+                    .dd_popup
+                    .map(|r| r.expand(2.0).contains(pos))
+                    .unwrap_or(false)
+                    || self.dd_cat_r.expand(1.0).contains(pos)
+                    || self.dd_sub_r.expand(1.0).contains(pos)
+                    || self.dd_home_r.expand(1.0).contains(pos);
+                if !inside {
+                    self.dd_open = None;
+                    self.dd_popup = None;
+                    // 关闭下拉的这次点击不再传给符号网格，否则会顺手打出一个符号
+                    self.swallow_click = true;
+                }
+            }
+        }
+
+        // 点设置面板之外 → 关掉它（同样吞掉这一下点击）
+        if self.settings_open && ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                let inside = self.settings_r.expand(2.0).contains(pos)
+                    || self.dd_home_r.expand(1.0).contains(pos);
+                if !inside {
+                    self.settings_open = false;
+                    self.swallow_click = true;
+                }
+            }
+        }
+
+        // 点网格菜单之外 → 关掉它
+        if self.grid_open && ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                if !self.grid_menu_r.expand(2.0).contains(pos)
+                    && !self.grid_btn_r.expand(1.0).contains(pos)
+                {
+                    self.grid_open = false;
+                }
+            }
+        }
+
+        // 点右键菜单之外 → 关掉它（右击别的符号会在网格里换成新菜单）
+        if self.ctx_menu.is_some() && ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                if !self.ctx_r.expand(2.0).contains(pos) {
+                    self.ctx_menu = None;
+                }
+            }
+        }
+        // 折叠时不留浮层
+        if self.collapsed {
+            self.grid_open = false;
+            self.ctx_menu = None;
+        }
+
+        if self.dd_open.is_none() && ctx.input(|i| i.raw_scroll_delta.y.abs() > 8.0) {
+            let d = if ctx.input(|i| i.raw_scroll_delta.y) > 0.0 {
+                -1
+            } else {
+                1
+            };
+            self.turn_page(d);
+        }
+
+        // 折叠成一条标题栏时不留下拉（没有空间展示）
+        if self.collapsed && self.dd_open.is_some() {
+            self.dd_open = None;
+            self.dd_popup = None;
+        }
+
+        // 行列数 / 折叠状态决定窗口大小（启动时也生效）
+        let want = vec2(
+            win_w(self.set.cols.clamp(4, 20)),
+            if self.collapsed {
+                H_COLLAPSED
+            } else {
+                win_h(self.set.rows.max(1))
+            },
+        );
+        if (self.win_size.0 - want.x).abs() > 0.5 || (self.win_size.1 - want.y).abs() > 0.5 {
+            self.win_size = (want.x, want.y);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
+            // 变大后可能顶出屏幕，等窗口真正改完再拉回来
+            self.clamp_at = Some(Instant::now() + Duration::from_millis(160));
+        }
+        if let Some(t) = self.clamp_at {
+            if Instant::now() >= t {
+                self.clamp_at = None;
+                if win::hwnd_valid() {
+                    win::clamp_work_area(self.hwnd);
+                }
+            }
+        }
+        if self.need_save && self.last_save.elapsed() > Duration::from_secs(3) {
+            self.need_save = false;
+            self.save();
+        }
+        if self.dirty {
+            self.rebuild();
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
+            .show(ctx, |ui| {
+                let full = ui.max_rect();
+                let panel = full.shrink(SHADOW).shrink(1.0);
+                self.paint_shadow(ui, panel);
+                ui.painter().rect_filled(panel, Rounding::same(12.0), bg());
+                ui.painter()
+                    .rect_stroke(panel, Rounding::same(12.0), Stroke::new(1.0, border()));
+
+                let inner = panel.shrink(PAD);
+                let band = Rect::from_min_max(
+                    pos2(panel.left(), panel.top() - 6.0),
+                    pos2(panel.right(), inner.top()),
+                );
+                self.drag_area(ui, band, "top-band");
+                let head = Rect::from_min_size(inner.min, vec2(inner.width(), HEADER_H));
+                self.header(ui, ctx, head);
+                if self.collapsed {
+                    return;
+                }
+                let y = head.max.y + HEAD_GAP;
+                let grid_rect = Rect::from_min_max(
+                    pos2(inner.left(), y),
+                    pos2(inner.right(), inner.bottom() - FOOTER_H - FOOT_GAP),
+                );
+                self.grid(ui, ctx, grid_rect);
+                let foot = Rect::from_min_size(
+                    pos2(inner.left(), inner.bottom() - FOOTER_H),
+                    vec2(inner.width(), FOOTER_H),
+                );
+                self.footer(ui, ctx, foot);
+
+                // 下拉列表（独立图层，所以画在网格上面也不会被抢点击）
+                if let Some(which) = self.dd_open {
+                    let bottom = inner.bottom() - FOOTER_H - 2.0;
+                    if which == 2 {
+                        // 主页菜单：常用符号 ┃ 复位位置 / 剪贴板 / 双击发送 / 深浅色 ┃ 设置
+                        let items = vec![
+                            "常用符号".to_string(),
+                            "复位位置".to_string(),
+                            "剪贴板".to_string(),
+                            "双击发送".to_string(),
+                            if dark() {
+                                "浅色模式".to_string()
+                            } else {
+                                "深色模式".to_string()
+                            },
+                            "设置…".to_string(),
+                        ];
+                        let mut checks = Vec::new();
+                        if self.set.clipboard {
+                            checks.push(2);
+                        }
+                        if self.set.dbl {
+                            checks.push(3);
+                        }
+                        if let Some(i) = self.dd_menu(
+                            ctx,
+                            self.dd_home_r,
+                            &items,
+                            usize::MAX,
+                            bottom,
+                            inner,
+                            false,
+                            &[0, 4],
+                            &checks,
+                        ) {
+                            self.dd_open = None;
+                            self.dd_popup = None;
+                            match i {
+                                0 => {
+                                    self.home = true;
+                                    self.fav = false;
+                                    self.set.home = true;
+                                    self.set.fav = false;
+                                    self.page = 0;
+                                    self.dirty = true;
+                                    self.need_save = true;
+                                }
+                                1 => {
+                                    // 复位位置：回到右下角
+                                    let ppp = ctx.pixels_per_point();
+                                    win::place_bottom_right(
+                                        self.hwnd,
+                                        (self.win_size.0 * ppp).round() as i32,
+                                        (self.win_size.1 * ppp).round() as i32,
+                                        (18.0 * ppp) as i32,
+                                    );
+                                    self.set.pos = None;
+                                    self.need_save = true;
+                                }
+                                2 => {
+                                    self.set.clipboard = !self.set.clipboard;
+                                    self.need_save = true;
+                                }
+                                3 => {
+                                    self.set.dbl = !self.set.dbl;
+                                    self.need_save = true;
+                                }
+                                4 => {
+                                    let on = !dark();
+                                    set_dark(on);
+                                    self.set.dark = on;
+                                    self.tex.clear(); // 字形纹理按主题重画
+                                    self.need_save = true;
+                                    ctx.request_repaint();
+                                }
+                                _ => {
+                                    self.settings_open = true;
+                                }
+                            }
+                        }
+                    } else {
+                        let (items, active, btn) = if which == 0 {
+                            (self.cat_items(), self.cat, self.dd_cat_r)
+                        } else {
+                            let items = self.sub_items();
+                            let active = self.cur_sub().min(items.len().saturating_sub(1));
+                            (items, active, self.dd_sub_r)
+                        };
+                        if let Some(i) =
+                            self.dd_menu(ctx, btn, &items, active, bottom, inner, which == 1, &[], &[])
+                        {
+                            if which == 0 {
+                                self.cat = i;
+                                if i == 0 {
+                                    self.set.sub_all = 0;
+                                }
+                                self.set.cat = i;
+                            } else {
+                                self.set_cur_sub(i);
+                            }
+                            self.home = false;
+                            self.fav = false;
+                            self.set.home = false;
+                            self.set.fav = false;
+                            self.dd_open = None;
+                            self.dd_popup = None;
+                            self.page = 0;
+                            if !self.query.is_empty() {
+                                self.query.clear();
+                            }
+                            self.dirty = true;
+                            self.need_save = true;
+                        }
+                    }
+                }
+
+                // 设置面板（独立图层，浮在最上面）
+                if self.settings_open {
+                    self.settings_panel(ctx, inner);
+                }
+                // 网格大小菜单
+                if self.grid_open {
+                    self.grid_menu(ctx, inner);
+                }
+                // 符号右键菜单，永远画在最上层
+                if self.ctx_menu.is_some() {
+                    self.symbol_menu(ctx, inner);
+                }
+            });
+
+        // 关闭下拉的那次点击，等鼠标松开后解除“吞掉”状态
+        if self.swallow_click && !ctx.input(|i| i.pointer.any_down()) {
+            self.swallow_click = false;
+        }
+
+        if self.cfg_err.is_some() && self.shown.is_empty() {
+            let msg = self.cfg_err.clone().unwrap_or_default();
+            egui::Window::new("配置读取失败")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.colored_label(red(), format!("{}：{}", self.cfg_path.display(), msg));
+                });
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save();
+    }
+}
+
+/// egui 的按键枚举 → Windows 虚拟键码（录制热键用）
+fn key_to_vk(k: egui::Key) -> Option<u32> {
+    use egui::Key as K;
+    let vk = match k {
+        K::Space => 0x20,
+        K::Enter => 0x0D,
+        K::Tab => 0x09,
+        K::Escape => 0x1B,
+        K::Backspace => 0x08,
+        K::Insert => 0x2D,
+        K::Delete => 0x2E,
+        K::Home => 0x24,
+        K::End => 0x23,
+        K::PageUp => 0x21,
+        K::PageDown => 0x22,
+        K::ArrowLeft => 0x25,
+        K::ArrowUp => 0x26,
+        K::ArrowRight => 0x27,
+        K::ArrowDown => 0x28,
+        K::F1 => 0x70,
+        K::F2 => 0x71,
+        K::F3 => 0x72,
+        K::F4 => 0x73,
+        K::F5 => 0x74,
+        K::F6 => 0x75,
+        K::F7 => 0x76,
+        K::F8 => 0x77,
+        K::F9 => 0x78,
+        K::F10 => 0x79,
+        K::F11 => 0x7A,
+        K::F12 => 0x7B,
+        other => {
+            let s = format!("{other:?}");
+            let mut it = s.chars();
+            let c = it.next()?;
+            if it.next().is_none() && c.is_ascii_alphanumeric() {
+                return Some(c.to_ascii_uppercase() as u32);
+            }
+            if let Some(n) = s.strip_prefix("Num").and_then(|x| x.parse::<u32>().ok()) {
+                if n <= 9 {
+                    return Some(0x60 + n);
+                }
+            }
+            return None;
+        }
+    };
+    Some(vk)
+}
+
+/// 超宽文本截断成「前若干字 + …」
+fn fit_label(p: &egui::Painter, text: &str, font: &FontId, max: f32) -> String {
+    if p.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x
+        <= max
+    {
+        return text.to_string();
+    }
+    let mut s = String::new();
+    let mut last = false;
+    for ch in text.chars() {
+        let cand = format!("{}{}", s, ch);
+        if p.layout_no_wrap(format!("{}…", cand), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            > max
+        {
+            last = true;
+            break;
+        }
+        s = cand;
+    }
+    let _ = last;
+    format!("{}…", s)
+}
+
+/// 全部符号：按符号本体去重（配置里同一符号可能出现在多个分类）
+fn dedup_entries(all: &[Entry]) -> Vec<Entry> {
+    let mut seen = std::collections::HashSet::new();
+    all.iter()
+        .filter(|e| seen.insert(e.sym.clone()))
+        .cloned()
+        .collect()
+}
+
+/// egui 自带控件（搜索框里的文字、hover 提示气泡）的配色跟着主题走
+/// 设置面板里的一行：左侧标签，右侧 “− 值 ＋”，返回 -1 / 0 / 1
+fn stepper_row(ui: &mut egui::Ui, r: Rect, id: &str, label: &str, val: &str) -> i32 {
+    let p = ui.painter().clone();
+    let cy = r.center().y;
+    p.text(
+        pos2(r.left(), cy),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        text_c(),
+    );
+    let plus = Rect::from_center_size(pos2(r.right() - 12.0, cy), vec2(22.0, 20.0));
+    let minus = Rect::from_center_size(pos2(r.right() - 84.0, cy), vec2(22.0, 20.0));
+    let valr = Rect::from_min_max(
+        pos2(minus.right() + 2.0, r.top()),
+        pos2(plus.left() - 2.0, r.bottom()),
+    );
+    let mut d = 0;
+    for (k, (rect, txt, delta)) in [(minus, "-", -1), (plus, "+", 1)].iter().enumerate() {
+        let resp = ui.interact(*rect, Id::new((id, k)), Sense::click());
+        if resp.hovered() {
+            p.rect_filled(*rect, Rounding::same(5.0), menu_hover());
+        }
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            *txt,
+            FontId::proportional(14.0),
+            if resp.hovered() { text_c() } else { idle_c() },
+        );
+        if resp.clicked() {
+            d = *delta;
+        }
+    }
+    p.text(
+        valr.center(),
+        Align2::CENTER_CENTER,
+        val,
+        FontId::proportional(12.5),
+        text_c(),
+    );
+    d
+}
+
+/// 设置面板底部的小按钮
+fn pop_btn(ui: &mut egui::Ui, r: Rect, id: &str, label: &str) -> bool {
+    let p = ui.painter().clone();
+    let resp = ui.interact(r, Id::new(id), Sense::click());
+    let fill = if resp.hovered() { menu_hover() } else { card() };
+    p.rect(r, Rounding::same(6.0), fill, Stroke::new(1.0, menu_border()));
+    p.text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        fit_label(&p, label, &FontId::proportional(11.5), r.width() - 10.0),
+        FontId::proportional(11.5),
+        if resp.hovered() { text_c() } else { idle_c() },
+    );
+    resp.clicked()
+}
+
+fn apply_visuals(ctx: &egui::Context, d: bool) {
+    let mut v = if d {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.override_text_color = Some(text_c());
+    v.panel_fill = Color32::TRANSPARENT;
+    v.window_fill = card();
+    v.window_stroke = Stroke::new(1.0, border());
+    v.window_rounding = Rounding::same(8.0);
+    v.widgets.noninteractive.bg_fill = card();
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border());
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, text_c());
+    v.selection.bg_fill = blue().gamma_multiply(0.42);
+    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    ctx.set_visuals(v);
+}
+
+/// 中文字体（页签/胶囊/状态条都是中文）：直接读系统完整字体，
+/// 以后往符号库里加任何生僻字/新符号都不会有缺字限制。
+fn install_fonts(ctx: &egui::Context) {
+    let cands = [
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/msyhl.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+        "C:/Windows/Fonts/simsun.ttc",
+    ];
+    let mut fonts = egui::FontDefinitions::default();
+    for path in cands {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("cjk".to_owned(), egui::FontData::from_owned(bytes));
+            fonts
+                .families
+                .get_mut(&egui::FontFamily::Proportional)
+                .unwrap()
+                .insert(0, "cjk".to_owned());
+            fonts
+                .families
+                .get_mut(&egui::FontFamily::Monospace)
+                .unwrap()
+                .push("cjk".to_owned());
+            break;
+        }
+    }
+    fonts
+        .families
+        .get_mut(&egui::FontFamily::Proportional)
+        .unwrap()
+        .insert(0, "cjk".to_owned());
+    fonts
+        .families
+        .get_mut(&egui::FontFamily::Monospace)
+        .unwrap()
+        .push("cjk".to_owned());
+    ctx.set_fonts(fonts);
+}
