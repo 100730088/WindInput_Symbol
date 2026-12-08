@@ -119,6 +119,10 @@ const FRAME_V: f32 = 2.0 * (SHADOW + 1.0 + PAD) + HEADER_H + HEAD_GAP + FOOTER_H
 /// 左右的固定开销同 SHADOW/PAD，另留 6 的余量
 const FRAME_H: f32 = 2.0 * (SHADOW + 1.0 + PAD) + 6.0;
 
+/// 主页菜单里带二级菜单的两行的下标（二级菜单以这两行为锚点向右展开）
+const MODE_ROW: usize = 5;
+const SCHEME_ROW: usize = 6;
+
 /// 列数 → 窗口宽度（格子刚好铺满，13 列时等于原来的 620）
 fn win_w(cols: usize) -> f32 {
     (FRAME_H + cols as f32 * CELL + (cols as f32 - 1.0) * GAP).max(MIN_W)
@@ -282,6 +286,12 @@ struct App {
     scheme_open: bool,
     /// 「方案」二级菜单矩形（上一帧，用于判断点外面关闭）
     scheme_r: Rect,
+    /// 「发送模式」二级菜单是否展开
+    mode_open: bool,
+    /// 「发送模式」二级菜单矩形（上一帧，用于判断点外面关闭）
+    mode_r: Rect,
+    /// 本帧鼠标悬停在哪个带二级菜单的行上（由 dd_menu 填，调用方据此展开）
+    dd_hover: Option<usize>,
     /// 主页菜单每一行的矩形（上一帧，把二级菜单对齐到「方案」行）
     dd_rows: Vec<Rect>,
     /// 正在录制显隐热键
@@ -400,6 +410,9 @@ impl App {
             schemes,
             scheme_open: false,
             scheme_r: Rect::ZERO,
+            mode_open: false,
+            mode_r: Rect::ZERO,
+            dd_hover: None,
             dd_rows: Vec::new(),
             hk_armed: false,
             ctx_menu: None,
@@ -865,6 +878,7 @@ impl App {
             if resp.clicked() {
                 self.dd_open = if open { None } else { Some(2) };
                 self.scheme_open = false;
+                self.mode_open = false;
                 self.dd_scroll = 0.0;
             }
             // 正在常用页时给个下划线提示
@@ -951,6 +965,7 @@ impl App {
         if cat_clicked {
             self.dd_open = if self.dd_open == Some(0) { None } else { Some(0) };
             self.scheme_open = false;
+            self.mode_open = false;
             self.dd_scroll = -1.0;
         }
         x = cat_r.right() + 6.0;
@@ -962,6 +977,7 @@ impl App {
         if sub_clicked {
             self.dd_open = if self.dd_open == Some(1) { None } else { Some(1) };
             self.scheme_open = false;
+            self.mode_open = false;
             self.dd_scroll = -1.0;
         }
         x = sub_r.right() + 10.0;
@@ -1182,7 +1198,7 @@ impl App {
         seps: &[usize],
         checks: &[usize],
         arrows: &[usize],
-        submenu: Option<usize>,
+        submenus: &[usize],
     ) -> Option<usize> {
         let font = FontId::proportional(12.5);
         let row_h = 22.0;
@@ -1253,8 +1269,8 @@ impl App {
         let pos = pos2(x, btn.bottom() + 5.0);
 
         let mut picked: Option<usize> = None;
-        // 鼠标是否停在带二级菜单的那一行上（用于悬停展开）
-        let mut hovered_sub = false;
+        // 鼠标是否停在某个带二级菜单的行上（用于悬停展开）
+        let mut hovered_sub: Option<usize> = None;
         let mut rect_out = Rect::from_min_size(pos, vec2(w, h));
 
         egui::Area::new(Id::new("dd-menu"))
@@ -1342,9 +1358,9 @@ impl App {
                         clip.line_segment([pos2(cx - 2.0, cy - 3.5), pos2(cx + 1.5, cy)], st);
                         clip.line_segment([pos2(cx + 1.5, cy), pos2(cx - 2.0, cy + 3.5)], st);
                     }
-                    // 悬停到该行即展开二级菜单
-                    if Some(i) == submenu && resp.hovered() {
-                        hovered_sub = true;
+                    // 悬停到该行即展开它的二级菜单
+                    if submenus.contains(&i) && resp.hovered() {
+                        hovered_sub = Some(i);
                     }
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1371,26 +1387,28 @@ impl App {
         self.dd_scroll = scroll;
         self.dd_popup = Some(rect_out);
         self.dd_rows = rows;
-        // 悬停在带二级菜单的行上 → 展开（首次展开时刷新方案列表）
-        if hovered_sub && !self.scheme_open {
-            self.schemes = config::list_schemes();
-            self.scheme_open = true;
-        }
+        // 交给调用方决定展开哪一个二级菜单
+        self.dd_hover = hovered_sub;
         picked
     }
 
-    /// 「方案」二级菜单：从主页菜单的「方案」行向右展开，列出 data 目录下的 json 方案
-    fn scheme_menu(&mut self, ctx: &egui::Context, inner: Rect) -> Option<String> {
-        let anchor = self.dd_rows.get(7).copied().unwrap_or(Rect::ZERO);
+    /// 二级菜单：从主页菜单的第 `row` 行向右展开（「发送模式」「方案」共用）。
+    /// `checks` 里的下标打勾；返回 (被点中的行下标, 菜单矩形)。
+    #[allow(clippy::too_many_arguments)]
+    fn sub_menu(
+        &mut self,
+        ctx: &egui::Context,
+        inner: Rect,
+        row: usize,
+        items: &[String],
+        checks: &[usize],
+        area: &str,
+        empty_hint: &str,
+    ) -> (Option<usize>, Rect) {
+        let anchor = self.dd_rows.get(row).copied().unwrap_or(Rect::ZERO);
         if anchor == Rect::ZERO || self.dd_popup.is_none() {
-            return None;
+            return (None, Rect::ZERO);
         }
-        let items = if self.schemes.is_empty() {
-            config::list_schemes()
-        } else {
-            self.schemes.clone()
-        };
-        let active = items.iter().position(|s| s == &self.scheme);
 
         let font = FontId::proportional(12.5);
         let row_h = 22.0;
@@ -1402,7 +1420,7 @@ impl App {
                 egui::LayerId::background(),
                 Rect::EVERYTHING,
             );
-            for it in &items {
+            for it in items {
                 let tw = probe
                     .layout_no_wrap(it.clone(), font.clone(), text_c())
                     .size()
@@ -1425,10 +1443,10 @@ impl App {
         y = y.clamp(inner.top() + 2.0, (inner.bottom() - h - 2.0).max(inner.top() + 2.0));
         let pos = pos2(x, y);
 
-        let mut picked: Option<String> = None;
+        let mut picked: Option<usize> = None;
         let mut out = Rect::from_min_size(pos, vec2(w, h));
 
-        egui::Area::new(Id::new("scheme-menu"))
+        egui::Area::new(Id::new(area))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -1450,7 +1468,7 @@ impl App {
                     p.text(
                         pos2(rect.left() + 10.0, rect.top() + pad + row_h * 0.5),
                         Align2::LEFT_CENTER,
-                        "data 目录下没有方案",
+                        empty_hint,
                         FontId::proportional(12.0),
                         idle_c(),
                     );
@@ -1461,11 +1479,9 @@ impl App {
                         pos2(rect.left() + 4.0, rect.top() + pad + i as f32 * row_h),
                         vec2(w - 8.0, row_h),
                     );
-                    let resp = ui.interact(rr, Id::new(("scheme-row", i)), Sense::click());
-                    let on = Some(i) == active;
+                    let resp = ui.interact(rr, Id::new((area, i)), Sense::click());
+                    let on = resp.hovered();
                     if on {
-                        p.rect_filled(rr, Rounding::same(6.0), menu_active_bg());
-                    } else if resp.hovered() {
                         p.rect_filled(rr, Rounding::same(6.0), menu_hover());
                     }
                     let shown = fit_label(&p, name, &font, w - 40.0);
@@ -1474,10 +1490,10 @@ impl App {
                         Align2::LEFT_CENTER,
                         shown,
                         font.clone(),
-                        if on { blue() } else { text_c() },
+                        if checks.contains(&i) { blue() } else { text_c() },
                     );
-                    // 当前生效的方案：名字后面打勾
-                    if on {
+                    // 打勾：用于「当前方案」「已开启的开关」
+                    if checks.contains(&i) {
                         let cx = rr.right() - 12.0;
                         let cy = rr.center().y;
                         let st = Stroke::new(1.6, blue());
@@ -1488,13 +1504,37 @@ impl App {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if resp.clicked() {
-                        picked = Some(name.clone());
+                        picked = Some(i);
                     }
                 }
             });
 
-        self.scheme_r = out;
-        picked
+        (picked, out)
+    }
+
+    /// 「方案」二级菜单：列出 data 目录下的 json 方案，当前项打勾
+    fn scheme_menu(&mut self, ctx: &egui::Context, inner: Rect) -> Option<String> {
+        let items = if self.schemes.is_empty() {
+            config::list_schemes()
+        } else {
+            self.schemes.clone()
+        };
+        let checks: Vec<usize> = items
+            .iter()
+            .position(|s| s == &self.scheme)
+            .into_iter()
+            .collect();
+        let (picked, r) = self.sub_menu(
+            ctx,
+            inner,
+            SCHEME_ROW,
+            &items,
+            &checks,
+            "scheme-menu",
+            "data 目录下没有方案",
+        );
+        self.scheme_r = r;
+        picked.map(|i| items[i].clone())
     }
 
     /// 帮助窗口：启动参数用法（模态浮窗，标题栏带 × 关闭）
@@ -2199,6 +2239,11 @@ impl App {
         }
         self.dirty = true;
         self.need_save = true;
+        // 「发后退出」：把符号送出去就关掉面板
+        if self.set.exit_after {
+            self.save();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn save(&mut self) {
@@ -2365,7 +2410,9 @@ impl eframe::App for App {
         // Esc：有关着的东西先关（下拉/右键菜单/设置面板），都没有就退出程序。
         // 隐藏面板走显隐热键或主页菜单；录制热键时 Esc 只取消录制，不往下走。
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !self.hk_armed {
-            if self.scheme_open {
+            if self.mode_open {
+                self.mode_open = false;
+            } else if self.scheme_open {
                 self.scheme_open = false;
             } else if self.dd_open.take().is_some() {
                 self.dd_popup = None;
@@ -2389,6 +2436,7 @@ impl eframe::App for App {
                 self.dd_open = None;
                 self.dd_popup = None;
                 self.scheme_open = false;
+                self.mode_open = false;
                 if self.settings_open {
                     self.settings_open = false;
                 }
@@ -2403,6 +2451,7 @@ impl eframe::App for App {
                     };
                     self.dd_scroll = -1.0;
                     self.scheme_open = false;
+                    self.mode_open = false;
                     if self.settings_open {
                         self.settings_open = false;
                     }
@@ -2411,15 +2460,19 @@ impl eframe::App for App {
             }
         }
 
-        // 「方案」二级菜单是悬停展开的：鼠标离开「方案」行与二级菜单后自动收起
-        if self.scheme_open && self.dd_open == Some(2) {
+        // 「发送模式」「方案」两个二级菜单都是悬停展开的：鼠标离开该行与它的二级菜单后自动收起
+        if self.dd_open == Some(2) && (self.mode_open || self.scheme_open) {
             if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
-                let on_row = self
-                    .dd_rows
-                    .get(7)
-                    .map(|r| r.expand(3.0).contains(pos))
-                    .unwrap_or(false);
-                if !on_row && !self.scheme_r.expand(3.0).contains(pos) {
+                let on_row = |row: usize| {
+                    self.dd_rows
+                        .get(row)
+                        .map(|r| r.expand(3.0).contains(pos))
+                        .unwrap_or(false)
+                };
+                if self.mode_open && !on_row(MODE_ROW) && !self.mode_r.expand(3.0).contains(pos) {
+                    self.mode_open = false;
+                }
+                if self.scheme_open && !on_row(SCHEME_ROW) && !self.scheme_r.expand(3.0).contains(pos) {
                     self.scheme_open = false;
                 }
             }
@@ -2435,11 +2488,13 @@ impl eframe::App for App {
                     || self.dd_cat_r.expand(1.0).contains(pos)
                     || self.dd_sub_r.expand(1.0).contains(pos)
                     || self.dd_home_r.expand(1.0).contains(pos)
-                    || (self.scheme_open && self.scheme_r.expand(2.0).contains(pos));
+                    || (self.scheme_open && self.scheme_r.expand(2.0).contains(pos))
+                    || (self.mode_open && self.mode_r.expand(2.0).contains(pos));
                 if !inside {
                     self.dd_open = None;
                     self.dd_popup = None;
                     self.scheme_open = false;
+                    self.mode_open = false;
                     // 关闭下拉的这次点击不再传给符号网格，否则会顺手打出一个符号
                     self.swallow_click = true;
                 }
@@ -2482,6 +2537,7 @@ impl eframe::App for App {
             self.grid_open = false;
             self.ctx_menu = None;
             self.scheme_open = false;
+            self.mode_open = false;
         }
 
         if self.dd_open.is_none() && ctx.input(|i| i.raw_scroll_delta.y.abs() > 8.0) {
@@ -2567,7 +2623,7 @@ impl eframe::App for App {
                 if let Some(which) = self.dd_open {
                     let bottom = inner.bottom() - FOOTER_H - 2.0;
                     if which == 2 {
-                        // 主页菜单：常用 / 收藏夹 ┃ 复位位置 / 深浅色 ┃ 剪贴板 / 双击发送 / 置顶 ┃ 方案 / 帮助 / 设置…
+                        // 主页菜单：常用 / 收藏夹 ┃ 复位位置 / 深浅色 ┃ 置顶 / 发送模式 ┃ 方案 / 帮助 / 设置…
                         let items = vec![
                             "常用符号".to_string(),
                             "收藏夹".to_string(),
@@ -2577,24 +2633,17 @@ impl eframe::App for App {
                             } else {
                                 "深色模式".to_string()
                             },
-                            "剪贴板".to_string(),
-                            "双击发送".to_string(),
                             "置顶".to_string(),
+                            "发送模式".to_string(),
                             "方案".to_string(),
                             "帮助".to_string(),
                             "设置…".to_string(),
                         ];
                         let mut checks = Vec::new();
-                        if self.set.clipboard {
+                        if self.set.topmost {
                             checks.push(4);
                         }
-                        if self.set.dbl {
-                            checks.push(5);
-                        }
-                        if self.set.topmost {
-                            checks.push(6);
-                        }
-                        if let Some(i) = self.dd_menu(
+                        let picked = self.dd_menu(
                             ctx,
                             self.dd_home_r,
                             &items,
@@ -2602,22 +2651,35 @@ impl eframe::App for App {
                             bottom,
                             inner,
                             false,
-                            &[1, 3, 6],
+                            &[1, 3, 5],
                             &checks,
-                            &[7],
-                            Some(7),
-                        ) {
-                            if i == 7 {
-                                // 「方案」：悬停即展开二级菜单（在 dd_menu 里处理）；
-                                // 点击时保持展开，不再切换，免得点一下就收起
+                            &[MODE_ROW, SCHEME_ROW],
+                            &[MODE_ROW, SCHEME_ROW],
+                        );
+                        // 悬停到带二级菜单的行 → 展开它，同时收起另一个
+                        match self.dd_hover {
+                            Some(MODE_ROW) => {
+                                self.scheme_open = false;
+                                self.mode_open = true;
+                            }
+                            Some(SCHEME_ROW) => {
+                                self.mode_open = false;
                                 if !self.scheme_open {
                                     self.schemes = config::list_schemes();
                                     self.scheme_open = true;
                                 }
+                            }
+                            _ => {}
+                        }
+                        if let Some(i) = picked {
+                            if i == MODE_ROW || i == SCHEME_ROW {
+                                // 「发送模式」「方案」：悬停即展开二级菜单；
+                                // 点击时保持展开，不切换也不收起
                             } else {
                             self.dd_open = None;
                             self.dd_popup = None;
                             self.scheme_open = false;
+                            self.mode_open = false;
                             match i {
                                 0 => {
                                     self.home = true;
@@ -2662,19 +2724,11 @@ impl eframe::App for App {
                                     ctx.request_repaint();
                                 }
                                 4 => {
-                                    self.set.clipboard = !self.set.clipboard;
-                                    self.need_save = true;
-                                }
-                                5 => {
-                                    self.set.dbl = !self.set.dbl;
-                                    self.need_save = true;
-                                }
-                                6 => {
                                     self.set.topmost = !self.set.topmost;
                                     win::set_topmost(self.set.topmost);
                                     self.need_save = true;
                                 }
-                                8 => {
+                                7 => {
                                     self.help_open = true;
                                     self.settings_open = false;
                                 }
@@ -2694,7 +2748,7 @@ impl eframe::App for App {
                             (items, active, self.dd_sub_r)
                         };
                         if let Some(i) =
-                            self.dd_menu(ctx, btn, &items, active, bottom, inner, which == 1, &[], &[], &[], None)
+                            self.dd_menu(ctx, btn, &items, active, bottom, inner, which == 1, &[], &[], &[], &[])
                         {
                             if which == 0 {
                                 self.cat = i;
@@ -2711,6 +2765,8 @@ impl eframe::App for App {
                             self.set.fav = false;
                             self.dd_open = None;
                             self.dd_popup = None;
+                            self.scheme_open = false;
+                            self.mode_open = false;
                             self.page = 0;
                             if !self.query.is_empty() {
                                 self.query.clear();
@@ -2721,10 +2777,50 @@ impl eframe::App for App {
                     }
                 }
 
+                // 「发送模式」二级菜单：贴在主页菜单的「发送模式」行右侧
+                if self.dd_open == Some(2) && self.mode_open {
+                    let items = vec![
+                        "剪贴板".to_string(),
+                        "双击发送".to_string(),
+                        "发后退出".to_string(),
+                    ];
+                    let mut checks = Vec::new();
+                    if self.set.clipboard {
+                        checks.push(0);
+                    }
+                    if self.set.dbl {
+                        checks.push(1);
+                    }
+                    if self.set.exit_after {
+                        checks.push(2);
+                    }
+                    let (picked, r) = self.sub_menu(
+                        ctx,
+                        inner,
+                        MODE_ROW,
+                        &items,
+                        &checks,
+                        "mode-menu",
+                        "没有可选项",
+                    );
+                    self.mode_r = r;
+                    if let Some(i) = picked {
+                        match i {
+                            0 => self.set.clipboard = !self.set.clipboard,
+                            1 => self.set.dbl = !self.set.dbl,
+                            _ => self.set.exit_after = !self.set.exit_after,
+                        }
+                        // 开关可以连续点，菜单保持展开
+                        self.need_save = true;
+                        ctx.request_repaint();
+                    }
+                }
+
                 // 「方案」二级菜单：贴在主页菜单的「方案」行右侧
                 if self.dd_open == Some(2) && self.scheme_open {
                     if let Some(name) = self.scheme_menu(ctx, inner) {
                         self.scheme_open = false;
+                        self.mode_open = false;
                         self.dd_open = None;
                         self.dd_popup = None;
                         self.switch_scheme(&name);

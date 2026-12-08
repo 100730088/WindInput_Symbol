@@ -215,6 +215,9 @@ pub struct Settings {
     /// 是否双击才发送（false = 单击即发送），默认开
     #[serde(default = "dbl_default")]
     pub dbl: bool,
+    /// 发送符号后是否退出程序（默认关）
+    #[serde(default)]
+    pub exit_after: bool,
     /// 收藏的符号文本（越靠前越新）
     #[serde(default)]
     pub favs: Vec<String>,
@@ -262,6 +265,7 @@ impl Default for Settings {
             hotkey: String::new(),
             clipboard: false,
             dbl: true,
+            exit_after: false,
             favs: Vec::new(),
             fav: false,
             topmost: true,
