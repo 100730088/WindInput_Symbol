@@ -2118,14 +2118,19 @@ impl App {
             .size()
             .x;
         let icon_w = if self.proc_icon.is_some() && !no_target {
-            19.0
+            20.0
         } else {
             0.0
         };
         let start = rect.center().x - (tw + icon_w) / 2.0;
         if !no_target {
             if let Some(t) = &self.proc_icon {
-                let ir = Rect::from_center_size(pos2(start + 7.5, cy), vec2(15.0, 15.0));
+                // 对齐到物理像素，避免半像素位置把边缘再啃掉一点
+                let ppp = ui.ctx().pixels_per_point();
+                let snap = |v: f32| (v * ppp).round() / ppp;
+                let il = snap(start);
+                let it = snap(cy - 8.0);
+                let ir = Rect::from_min_max(pos2(il, it), pos2(il + 16.0, it + 16.0));
                 p.image(
                     t.id(),
                     ir,
@@ -2282,14 +2287,21 @@ impl eframe::App for App {
                 let h = HWND(self.target as *mut _);
                 if let Some((w, hh, px)) = win::file_icon(&win::process_path(h)) {
                     if w > 0 && hh > 0 && px.len() >= w * hh * 4 {
-                        let pixels = px
-                            .chunks_exact(4)
-                            .map(|c| {
-                                Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
-                            })
-                            .collect::<Vec<_>>();
+                        // 给图标四周补 2px 透明边：不少 exe 的圆形图标正好顶到
+                        // 位图边缘，缩到小尺寸后右下会是硬切边，看着像被裁掉。
+                        let pad = 2usize;
+                        let (pw, ph) = (w + pad * 2, hh + pad * 2);
+                        let mut pixels = vec![Color32::TRANSPARENT; pw * ph];
+                        for y in 0..hh {
+                            for x in 0..w {
+                                let i = (y * w + x) * 4;
+                                pixels[(y + pad) * pw + x + pad] = Color32::from_rgba_unmultiplied(
+                                    px[i], px[i + 1], px[i + 2], px[i + 3],
+                                );
+                            }
+                        }
                         let img = egui::ColorImage {
-                            size: [w, hh],
+                            size: [pw, ph],
                             pixels,
                         };
                         self.proc_icon = Some(ctx.load_texture(
