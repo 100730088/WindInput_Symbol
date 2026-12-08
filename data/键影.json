@@ -1,6 +1,6 @@
 {
   "_说明": [
-    "符号输入法（符影）分类配置表。完全按结构组织，不含 id：一级分类下嵌套二级分类，二级分类下嵌套符号条目。",
+    "分类配置表。完全按结构组织，不含 id：一级分类下嵌套二级分类，二级分类下嵌套符号条目。",
     "界面的页签、标签、顺序全部由本文件的层级与数组顺序决定，程序不依赖任何分类 id。",
     "每个符号是一条三元组数组 [码位, 符号, 名称]，顺序固定；名称是字符串数组，可含多个别名，用于搜索匹配。",
     "例：[\"U+02D9\", \"˙\", [\"上标点\"]]。用数组而非对象是为了去掉键名、压缩体积，取值一律按下标 0/1/2。",
@@ -8,7 +8,9 @@
     "「名称」不携带变体选择符差异：符号库里 ☺️ 与 ☺ 是两条记录，此处名称已取并集。",
     "同一个符号可以出现在多个二级分类中（原版即如此），这是有意的交叉挂载；各条目自带名称，互不引用。",
     "ASCII 组（原 id 1028）在原版 .rdata 中为空串，内容由程序运行时生成（TAB、空格、! 到 ~，共 96 个），此处已按该规则展开并补齐中文名。",
-    "符号按原样保存，保留变体选择符（U+FE0E/U+FE0F）；与符号库比对时需先去掉这些选择符。"
+    "符号按原样保存，保留变体选择符（U+FE0E/U+FE0F）；与符号库比对时需先去掉这些选择符。",
+    "「Emoji表情」的数据来源——清单：Unicode 官方 emoji-test.txt（18.0 版）https://unicode.org/Public/emoji/latest/emoji-test.txt ，只取 fully-qualified，排除肤色（U+1F3FB~1F3FF）与发色（U+1F9B0~1F9B3）变体；中文名与关键词：CLDR 中文注解 https://raw.githubusercontent.com/unicode-org/cldr/main/common/annotations/zh.xml",
+    "Segoe UI Emoji 画不出的新 emoji（Unicode 14~16 新增的 138 项）改用自带的 fonts/NotoColorEmoji.ttf 渲染，其源字体为 Noto Color Emoji 2.057：https://raw.githubusercontent.com/googlefonts/noto-emoji/main/2D/fonts/NotoColorEmoji.ttf —— 注意字体在仓库的 2D/fonts 目录下，fonts/ 目录里没有。"
   ],
   "文字数理": {
     "标点符号": [

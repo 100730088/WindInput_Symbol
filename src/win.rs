@@ -11,9 +11,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOPMOST,
-    SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, IsIconic, IsWindowVisible,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_NOTOPMOST,
+    HWND_TOPMOST, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    IsIconic, IsWindowVisible,
 };
 
 pub static HOTKEY_HIT: AtomicBool = AtomicBool::new(false);
@@ -275,6 +276,41 @@ pub fn word_select() {
     }
 }
 
+/// 是否置顶（默认开）。show / move_to / place_bottom_right 都读这个，
+/// 取消置顶后这些操作不会又把窗口拉回最前。
+static TOPMOST: AtomicBool = AtomicBool::new(true);
+
+pub fn set_topmost(on: bool) {
+    TOPMOST.store(on, Ordering::Relaxed);
+    let h = hwnd();
+    if h.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            h,
+            Some(if TOPMOST.load(Ordering::Relaxed) {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            }),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn insert_pos() -> HWND {
+    if TOPMOST.load(Ordering::Relaxed) {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    }
+}
+
 pub fn is_shown(h: HWND) -> bool {
     if h.0.is_null() {
         return false;
@@ -294,7 +330,7 @@ pub fn show(h: HWND, focus: bool) {
         }
         let _ = SetWindowPos(
             h,
-            Some(HWND_TOPMOST),
+            Some(insert_pos()),
             0,
             0,
             0,
@@ -381,7 +417,7 @@ pub fn place_bottom_right(h: HWND, w: i32, ht: i32, margin: i32) {
         }
         let x = r.right - w - margin;
         let y = r.bottom - ht - margin;
-        let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(h, Some(insert_pos()), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
@@ -390,7 +426,7 @@ pub fn move_to(h: HWND, x: i32, y: i32) {
         return;
     }
     unsafe {
-        let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(h, Some(insert_pos()), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 

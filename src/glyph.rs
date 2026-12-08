@@ -127,14 +127,15 @@ fn first_font(coll: &IDWriteFontCollection, family: &str) -> Option<IDWriteFont>
     }
 }
 
-/// 程序目录里的备用 emoji 字体（相对够了，找两层）
+/// 数据目录里的备用 emoji 字体（data/NotoColorEmoji.ttf；老版本的 fonts/ 也认）
 fn find_emoji_font() -> Option<std::path::PathBuf> {
     let dir = crate::config::exe_dir();
     for p in [
+        crate::config::data_dir().join("NotoColorEmoji.ttf"),
         dir.join("fonts").join("NotoColorEmoji.ttf"),
         dir.join("NotoColorEmoji.ttf"),
         dir.parent()
-            .map(|d| d.join("fonts").join("NotoColorEmoji.ttf"))
+            .map(|d| d.join("data").join("NotoColorEmoji.ttf"))
             .unwrap_or_default(),
     ] {
         if !p.as_os_str().is_empty() && p.is_file() {

@@ -3,9 +3,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// 符号分类配置文件名
+/// 数据目录（与程序同级）：方案 *.json 与 NotoColorEmoji.ttf 都放这里
+pub const DATA_DIR: &str = "data";
+/// 默认方案名（data 目录下 json 的文件名前缀）
+pub const DEFAULT_SCHEME: &str = "键影";
+/// 老版本的符号表文件名（data/键影.json 不存在时自动搬过去）
 pub const SYMBOL_FILE: &str = "symbols.json";
-/// 界面设置文件名
+/// 界面设置文件名（仍放在程序目录，不进 data）
 pub const CONFIG_FILE: &str = "config.json";
 /// 旧文件名（自动迁移）
 const SYMBOL_FILE_OLD: &str = "符影分类配置.json";
@@ -217,9 +221,23 @@ pub struct Settings {
     /// 是否停在收藏视图
     #[serde(default)]
     pub fav: bool,
+    /// 窗口是否置顶（默认开）
+    #[serde(default = "topmost_default")]
+    pub topmost: bool,
+    /// 当前生效的方案名（data 目录下 json 文件名去扩展名）
+    #[serde(default = "scheme_default")]
+    pub scheme: String,
+}
+
+fn scheme_default() -> String {
+    DEFAULT_SCHEME.to_string()
 }
 
 fn dbl_default() -> bool {
+    true
+}
+
+fn topmost_default() -> bool {
     true
 }
 
@@ -246,6 +264,8 @@ impl Default for Settings {
             dbl: true,
             favs: Vec::new(),
             fav: false,
+            topmost: true,
+            scheme: scheme_default(),
         }
     }
 }
@@ -287,6 +307,89 @@ pub fn exe_dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|x| x.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 依次尝试的目录：程序目录 → 上一层 → 上两层 → 当前工作目录
+fn search_dirs() -> Vec<PathBuf> {
+    let dir = exe_dir();
+    let mut dirs = vec![dir.clone()];
+    let mut cur = dir;
+    for _ in 0..2 {
+        match cur.parent() {
+            Some(p) => {
+                cur = p.to_path_buf();
+                dirs.push(cur.clone());
+            }
+            None => break,
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if !dirs.contains(&cwd) {
+            dirs.push(cwd);
+        }
+    }
+    dirs
+}
+
+/// 数据目录：优先用已存在的 data，都没有就指向程序目录下的 data
+pub fn data_dir() -> PathBuf {
+    for d in search_dirs() {
+        let p = d.join(DATA_DIR);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    exe_dir().join(DATA_DIR)
+}
+
+/// data 目录下的所有方案名（json 文件名去扩展名），按名称排序
+pub fn list_schemes() -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(data_dir()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let is_json = p
+                .extension()
+                .map(|x| x.eq_ignore_ascii_case("json"))
+                .unwrap_or(false);
+            if !is_json {
+                continue;
+            }
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if stem.starts_with('_') || stem.is_empty() {
+                    continue;
+                }
+                v.push(stem.to_string());
+            }
+        }
+    }
+    v.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    v.dedup();
+    v
+}
+
+/// 按方案名加载符号表，返回（实际读取的路径, 结果）。
+/// data/<方案>.json 不存在时，把老版本的 symbols.json 搬进 data 再读。
+pub fn load_scheme(name: &str) -> (PathBuf, Result<Config, String>) {
+    let dir = data_dir();
+    let target = dir.join(format!("{name}.json"));
+    if target.is_file() {
+        return (target.clone(), load_config(&target));
+    }
+    if let Some(old) = find_config(SYMBOL_FILE) {
+        if std::fs::create_dir_all(&dir).is_ok() && std::fs::copy(&old, &target).is_ok() {
+            return (target.clone(), load_config(&target));
+        }
+        return (old.clone(), load_config(&old));
+    }
+    (target.clone(), Err("读取失败: 找不到方案文件".to_string()))
 }
 
 /// 程序文件夹内的配置文件，找不到就往上一层找（方便从 target 目录直接跑）；

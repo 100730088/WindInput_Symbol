@@ -99,8 +99,9 @@ fn ink() -> (f32, f32, f32) {
 }
 
 // ---------- 尺寸 ----------
-/// 窗口宽度的下限：标题栏（导航 + 主页 + 两个下拉 + 搜索 + 微调）至少要这么宽
-const MIN_W: f32 = 560.0;
+/// 窗口宽度的下限：顶栏压到最紧（搜索框 48、一级 40、二级 46）还能排下的宽度
+/// （含左右各 13px 的阴影/描边/内边距）。再窄就没法放了。
+const MIN_W: f32 = 415.0;
 const H_COLLAPSED: f32 = 54.0;
 const SHADOW: f32 = 6.0;
 const PAD: f32 = 6.0;
@@ -125,6 +126,94 @@ fn win_w(cols: usize) -> f32 {
 /// 行数 → 窗口高度（6 行时约 365）
 fn win_h(rows: usize) -> f32 {
     FRAME_V + rows as f32 * CELL + (rows as f32 - 1.0) * GAP
+}
+
+/// 一级分类名 → 下标（精确优先，包含兜底）
+fn find_cat(cfg: &Config, name: &str) -> Option<usize> {
+    let n = name.trim();
+    cfg.cats
+        .iter()
+        .position(|c| c.name == n)
+        .or_else(|| cfg.cats.iter().position(|c| c.name.contains(n)))
+}
+
+/// 某个一级分类下的二级分类名 → 下标
+fn find_sub(cat: &config::Cat, name: &str) -> Option<usize> {
+    let n = name.trim();
+    cat.subs
+        .iter()
+        .position(|s| s.name == n)
+        .or_else(|| cat.subs.iter().position(|s| s.name.contains(n)))
+}
+
+/// 在所有一级分类里找第一个含该二级名的 (一级下标, 二级下标)
+fn find_sub_any(cfg: &Config, name: &str) -> Option<(usize, usize)> {
+    for (ci, c) in cfg.cats.iter().enumerate() {
+        if let Some(si) = find_sub(c, name) {
+            return Some((ci, si));
+        }
+    }
+    None
+}
+
+/// 解析启动参数并覆盖本次会话的初始分类。
+/// 参数：[一级分类名] [二级分类名]；单参数 ALL/FAV/USED = 全部/收藏夹/常用。
+fn apply_launch_args(set: &mut Settings, cfg: &Config, args: &[String]) {
+    if args.is_empty() {
+        return;
+    }
+    let a0 = args[0].trim();
+
+    // 单参数特殊视图
+    if args.len() == 1 {
+        match a0.to_ascii_uppercase().as_str() {
+            "ALL" => {
+                set.home = false;
+                set.fav = false;
+                set.cat = 0;
+                set.sub_all = 0;
+                return;
+            }
+            "FAV" => {
+                set.fav = true;
+                set.home = false;
+                return;
+            }
+            "USED" => {
+                set.home = true;
+                set.fav = false;
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // 先把第一个参数当一级分类名
+    if let Some(ci) = find_cat(cfg, a0) {
+        set.home = false;
+        set.fav = false;
+        set.cat = ci + 1;
+        if args.len() >= 2 {
+            // 双参数：在该一级下定位二级；匹配不到就落到「二级：全部」
+            let si = find_sub(&cfg.cats[ci], &args[1]).map(|x| x + 1).unwrap_or(0);
+            set.set_sub(ci, si);
+        } else {
+            // 只传一级 → 二级默认全部
+            set.set_sub(ci, 0);
+        }
+        return;
+    }
+
+    // 第一个参数没匹配到一级：
+    // 双参数时尝试把第二个参数当二级名定位到第一个含它的一级；
+    // 单参数时把这一个参数当二级名（「只传第二个参数」的情形）。
+    let sub_arg = if args.len() >= 2 { &args[1] } else { &args[0] };
+    if let Some((ci, si)) = find_sub_any(cfg, sub_arg) {
+        set.home = false;
+        set.fav = false;
+        set.cat = ci + 1;
+        set.set_sub(ci, si + 1);
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -183,6 +272,18 @@ struct App {
     settings_open: bool,
     /// 设置面板矩形（上一帧，用来判断点外面关闭）
     settings_r: Rect,
+    /// 帮助窗口是否展开（显示启动参数用法）
+    help_open: bool,
+    /// 当前生效的方案名（data 目录下 json 文件名去扩展名）
+    scheme: String,
+    /// data 目录下的方案列表（展开「方案」二级菜单时刷新）
+    schemes: Vec<String>,
+    /// 「方案」二级菜单是否展开
+    scheme_open: bool,
+    /// 「方案」二级菜单矩形（上一帧，用于判断点外面关闭）
+    scheme_r: Rect,
+    /// 主页菜单每一行的矩形（上一帧，把二级菜单对齐到「方案」行）
+    dd_rows: Vec<Rect>,
     /// 正在录制显隐热键
     hk_armed: bool,
     /// 符号右键菜单：(弹出位置, 符号, 名称)
@@ -200,6 +301,8 @@ struct App {
     collapsed: bool,
 
     shown: Vec<Entry>,
+    /// 符号 → 所属分类路径（一级>二级），同一符号可挂多个分类
+    cat_paths: HashMap<String, Vec<String>>,
     title: String,
     dirty: bool,
     all: Vec<Entry>,
@@ -239,25 +342,40 @@ impl App {
             use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        let cfg_path =
-            config::locate(config::SYMBOL_FILE);
         let set_path = config::locate(config::CONFIG_FILE);
+        let mut set = config::load_settings(&set_path);
+        // 方案：先看配置里记的名字；data 里没有这份就退到第一个可用方案
+        let schemes = config::list_schemes();
+        let mut scheme = set.scheme.trim().to_string();
+        if scheme.is_empty() {
+            scheme = config::DEFAULT_SCHEME.to_string();
+        }
+        if !schemes.is_empty() && !schemes.iter().any(|s| s == &scheme) {
+            scheme = schemes[0].clone();
+        }
+        let (cfg_path, cfg_res) = config::load_scheme(&scheme);
         let mut cfg_err = None;
-        let cfg = match config::load_config(&cfg_path) {
+        let cfg = match cfg_res {
             Ok(c) => c,
             Err(e) => {
                 cfg_err = Some(e);
                 Config::default()
             }
         };
-        let mut set = config::load_settings(&set_path);
+        set.scheme = scheme.clone();
+        // 启动参数覆盖初始分类：exe [一级分类名] [二级分类名]
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        apply_launch_args(&mut set, &cfg, &args);
         set.cols = set.cols.clamp(4, 20);
         set.rows = set.rows.clamp(1, 16);
         // 主题完全由用户选择，存在 设置.json 的 dark 字段里
         set_dark(set.dark);
         // 显隐热键：默认不设，读配置里的组合键
         win::set_hotkey(win::parse_hotkey(&set.hotkey));
+        // 置顶开关：先把值存进静态量，拿到 hwnd 后再真正套用
+        win::set_topmost(set.topmost);
         let all = cfg.all_entries();
+        let cat_paths = build_cat_paths(&cfg);
         let mut app = App {
             cfg,
             set,
@@ -277,6 +395,12 @@ impl App {
             dd_home_r: Rect::ZERO,
             settings_open: false,
             settings_r: Rect::ZERO,
+            help_open: false,
+            scheme,
+            schemes,
+            scheme_open: false,
+            scheme_r: Rect::ZERO,
+            dd_rows: Vec::new(),
             hk_armed: false,
             ctx_menu: None,
             ctx_r: Rect::ZERO,
@@ -289,6 +413,7 @@ impl App {
             title: String::new(),
             dirty: true,
             all,
+            cat_paths,
             glyphs: glyph::GlyphRenderer::new(),
             tex: HashMap::new(),
             all_total: 0,
@@ -408,18 +533,59 @@ impl App {
         self.dirty = false;
     }
 
+    /// 切换方案：重新读 data/<名字>.json，重建全部符号与分类路径
+    fn switch_scheme(&mut self, name: &str) {
+        if name == self.scheme {
+            return;
+        }
+        let (path, res) = config::load_scheme(name);
+        let cfg = match res {
+            Ok(c) => c,
+            Err(e) => {
+                self.toast = Some((format!("方案「{}」{}", name, e), Instant::now()));
+                self.need_save = true;
+                return;
+            }
+        };
+        self.cfg = cfg;
+        self.cfg_path = path;
+        self.cfg_err = None;
+        self.scheme = name.to_string();
+        self.set.scheme = name.to_string();
+        self.all = self.cfg.all_entries();
+        self.cat_paths = build_cat_paths(&self.cfg);
+        self.all_total = self.cfg.cats.iter().map(|c| c.count).sum();
+        // 旧方案里的分类下标可能越界，统一夹回有效范围
+        self.cat = self.cat.min(self.cfg.cats.len());
+        self.set.cat = self.cat;
+        for ci in 0..self.cfg.cats.len() {
+            if self.set.sub_of(ci) > self.cfg.cats[ci].subs.len() {
+                self.set.set_sub(ci, 0);
+            }
+        }
+        let flat_max: usize = self.cfg.cats.iter().map(|c| c.subs.len()).sum();
+        if self.set.sub_all > flat_max {
+            self.set.sub_all = 0;
+        }
+        self.page = 0;
+        self.tex.clear();
+        self.dirty = true;
+        self.need_save = true;
+        self.toast = Some((format!("方案：{}", name), Instant::now()));
+    }
+
     // ---------------- 分类选择 ----------------
 
-    /// 第一个下拉的当前显示名
+    /// 第一个下拉的当前显示名（选「全部」时标明是一级）
     fn cat_label(&self) -> String {
         if self.cat == 0 {
-            "全部".into()
+            "一级：全部".into()
         } else {
             self.cfg
                 .cats
                 .get(self.cat - 1)
                 .map(|c| c.name.clone())
-                .unwrap_or_else(|| "全部".into())
+                .unwrap_or_else(|| "一级：全部".into())
         }
     }
 
@@ -455,11 +621,11 @@ impl App {
         None
     }
 
-    /// 第二个下拉的当前显示名
+    /// 第二个下拉的当前显示名（选「全部」时标明是二级）
     fn sub_label(&self) -> String {
         let k = self.cur_sub();
         if k == 0 {
-            return "全部".into();
+            return "二级：全部".into();
         }
         let name = if self.cat == 0 {
             self.flat_sub(k)
@@ -472,7 +638,7 @@ impl App {
                 .and_then(|c| c.subs.get(k - 1))
                 .map(|x| x.name.clone())
         };
-        name.unwrap_or_else(|| "全部".into())
+        name.unwrap_or_else(|| "二级：全部".into())
     }
 
     /// 第一个下拉的候选项（首项固定是「全部」）
@@ -634,6 +800,21 @@ impl App {
         }
     }
 
+    /// 常用符号 / 收藏夹切换（爱心按钮、菜单项、快捷键 1 共用）
+    fn toggle_fav(&mut self) {
+        let on = self.fav;
+        self.fav = !on;
+        self.home = on;
+        self.set.fav = self.fav;
+        self.set.home = self.home;
+        if !self.query.is_empty() {
+            self.query.clear();
+        }
+        self.page = 0;
+        self.dirty = true;
+        self.need_save = true;
+    }
+
     fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: Rect) {
         let p = ui.painter().clone();
         let cy = rect.center().y;
@@ -641,6 +822,61 @@ impl App {
 
         // 拖动整条标题栏移动窗口
         self.drag_area(ui, rect, "hdr-drag");
+
+        // 菜单按钮（原「主页」文字按钮）：汉堡图标，点开同一份主页下拉，移到爱心左边
+        {
+            let r = Rect::from_center_size(pos2(x + 12.0, cy), vec2(24.0, 22.0));
+            let resp = ui.interact(r, Id::new("hdr-menu"), Sense::click());
+            let open = self.dd_open == Some(2);
+            if open || resp.hovered() {
+                p.rect_filled(
+                    r,
+                    Rounding::same(5.0),
+                    if open { blue_bg() } else { hover_bg() },
+                );
+            }
+            let col = if open {
+                blue()
+            } else if resp.hovered() {
+                text_c()
+            } else {
+                idle_c()
+            };
+            let cc = r.center();
+            for dy in [-4.0, 0.0, 4.0] {
+                p.line_segment(
+                    [pos2(cc.x - 6.5, cc.y + dy), pos2(cc.x + 6.5, cc.y + dy)],
+                    Stroke::new(1.6, col),
+                );
+            }
+            {
+                // 悬停提示：第一行「菜单」，第二行显示当前方案
+                let scheme_name = self.scheme.clone();
+                resp.clone().on_hover_ui(move |ui| {
+                    ui.label("菜单");
+                    ui.label(
+                        egui::RichText::new(format!("方案：{}", scheme_name))
+                            .size(11.0)
+                            .color(dim_c()),
+                    );
+                });
+            }
+            self.dd_home_r = r;
+            if resp.clicked() {
+                self.dd_open = if open { None } else { Some(2) };
+                self.scheme_open = false;
+                self.dd_scroll = 0.0;
+            }
+            // 正在常用页时给个下划线提示
+            if self.home {
+                let uy = rect.bottom() - 2.0;
+                p.line_segment(
+                    [pos2(cc.x - 9.0, uy), pos2(cc.x + 9.0, uy)],
+                    Stroke::new(2.0, blue()),
+                );
+            }
+            x += 28.0;
+        }
 
         // 收藏夹开关：直接用 Emoji 里的红心 ❤️（未收藏时淡化）
         {
@@ -666,74 +902,66 @@ impl App {
                 );
             }
             resp.clone().on_hover_text(if on {
-                "收藏夹 · 点击回到常用符号"
+                "收藏夹 · 点击回到常用符号（快捷键 1）"
             } else {
-                "常用符号 · 点击查看收藏夹"
+                "常用符号 · 点击查看收藏夹（快捷键 1）"
             });
             if resp.clicked() {
-                self.fav = !on;
-                self.home = on;
-                self.set.fav = self.fav;
-                self.set.home = self.home;
-                if !self.query.is_empty() {
-                    self.query.clear();
-                }
-                self.page = 0;
-                self.dirty = true;
-                self.need_save = true;
+                self.toggle_fav();
             }
             x += 26.0;
         }
         x += 6.0;
 
-        // 主页 → 下拉菜单（常用符号 / 复位位置 / 深色·浅色 / 设置）
-        {
-            let (h_r, h_clicked) = self.dd_button(
-                ui,
-                x,
-                cy,
-                "dd-home",
-                "主页",
-                self.dd_open == Some(2),
-                56.0,
-            );
-            self.dd_home_r = h_r;
-            if h_clicked {
-                self.dd_open = if self.dd_open == Some(2) { None } else { Some(2) };
-                self.dd_scroll = 0.0;
-            }
-            // 正在常用页时给个下划线提示
-            if self.home {
-                let uy = rect.bottom() - 2.0;
-                p.line_segment(
-                    [
-                        pos2(h_r.center().x - 9.0, uy),
-                        pos2(h_r.center().x + 9.0, uy),
-                    ],
-                    Stroke::new(2.0, blue()),
-                );
-            }
-            x = h_r.right() + 10.0;
+        // 一级 / 二级分类下拉：宽度按顶栏剩余空间分配。
+        // 空间不够时按顺序让位：先缩搜索框（150→48），再缩一级（78→40）、二级（108→46）。
+        let cat_lb = self.cat_label();
+        let sub_lb = self.sub_label();
+        let f12 = FontId::proportional(12.5);
+        let cat_txt = p
+            .layout_no_wrap(cat_lb.clone(), f12.clone(), text_c())
+            .size()
+            .x;
+        let sub_txt = p
+            .layout_no_wrap(sub_lb.clone(), f12.clone(), text_c())
+            .size()
+            .x;
+        // 顶栏左端固定到 60，右端（搜索框右边到窗口右边）固定 123
+        let mid_total = (rect.width() - 60.0 - 123.0).max(0.0);
+        let mut cat_mw = cat_txt.min(78.0);
+        let mut sub_mw = sub_txt.min(108.0);
+        let mut search_w = 150.0;
+        let ideal = (cat_mw + 26.0) + 6.0 + (sub_mw + 26.0) + 10.0 + search_w;
+        let mut d = (ideal - mid_total).max(0.0);
+        if d > 0.0 {
+            let k = d.min((search_w - 48.0).max(0.0));
+            search_w -= k;
+            d -= k;
+            let k = d.min((cat_mw - 40.0).max(0.0));
+            cat_mw -= k;
+            d -= k;
+            let k = d.min((sub_mw - 46.0).max(0.0));
+            sub_mw -= k;
         }
 
         // 一级分类下拉
-        let cat_lb = self.cat_label();
         let (cat_r, cat_clicked) =
-            self.dd_button(ui, x, cy, "dd-cat", &cat_lb, self.dd_open == Some(0), 78.0);
+            self.dd_button(ui, x, cy, "dd-cat", &cat_lb, self.dd_open == Some(0), cat_mw);
         self.dd_cat_r = cat_r;
         if cat_clicked {
             self.dd_open = if self.dd_open == Some(0) { None } else { Some(0) };
+            self.scheme_open = false;
             self.dd_scroll = -1.0;
         }
         x = cat_r.right() + 6.0;
 
         // 二级分类下拉
-        let sub_lb = self.sub_label();
         let (sub_r, sub_clicked) =
-            self.dd_button(ui, x, cy, "dd-sub", &sub_lb, self.dd_open == Some(1), 108.0);
+            self.dd_button(ui, x, cy, "dd-sub", &sub_lb, self.dd_open == Some(1), sub_mw);
         self.dd_sub_r = sub_r;
         if sub_clicked {
             self.dd_open = if self.dd_open == Some(1) { None } else { Some(1) };
+            self.scheme_open = false;
             self.dd_scroll = -1.0;
         }
         x = sub_r.right() + 10.0;
@@ -741,22 +969,27 @@ impl App {
         // 右侧：关闭 / 折叠 / 列数 / 搜索
         let close_r = Rect::from_center_size(pos2(rect.right() - 11.0, cy), vec2(22.0, 22.0));
         let cresp = ui.interact(close_r, Id::new("hdr-close"), Sense::click());
-        p.circle_filled(
-            close_r.center(),
-            11.0,
-            if cresp.hovered() {
-                red()
-            } else {
-                Color32::from_rgb(0xF2, 0x55, 0x55)
-            },
-        );
-        p.text(
-            close_r.center(),
-            Align2::CENTER_CENTER,
-            "×",
-            FontId::proportional(15.0),
-            Color32::WHITE,
-        );
+        if cresp.hovered() {
+            p.rect_filled(close_r, Rounding::same(5.0), hover_bg());
+        }
+        // 关闭图标也用 Emoji ❌（和红心一样走彩色字形渲染）
+        if let Some(tid) = self.glyph_tex(ctx, "❌") {
+            p.image(
+                tid,
+                Rect::from_center_size(close_r.center(), vec2(15.0, 15.0)),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            p.text(
+                close_r.center(),
+                Align2::CENTER_CENTER,
+                "❌",
+                FontId::proportional(13.0),
+                red(),
+            );
+        }
+        cresp.clone().on_hover_text("关闭");
         if cresp.clicked() {
             self.save();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -814,23 +1047,33 @@ impl App {
             self.grid_open = !self.grid_open;
         }
 
-        // 搜索框
+        // 搜索框：宽度弹性，顶栏紧时先缩它（150 → 48）
         let sright = grp_r.left() - 8.0;
-        let sleft = (x + 10.0).max(sright - 150.0);
-        if sright - sleft > 60.0 {
-            let sr =
-                Rect::from_center_size(pos2((sleft + sright) / 2.0, cy), vec2(sright - sleft, 24.0));
+        // x 已经是二级按钮右侧 +10，正好是搜索框的左边界
+        let sw = (sright - x).clamp(0.0, 150.0);
+        let sleft = sright - sw;
+        if sw >= 44.0 {
+            let sr = Rect::from_center_size(pos2((sleft + sright) / 2.0, cy), vec2(sw, 24.0));
             p.rect(sr, Rounding::same(12.0), card(), Stroke::new(1.0, border()));
-            let mag = pos2(sr.left() + 12.0, cy);
+            let mag = pos2(sr.left() + 11.0, cy);
             p.circle_stroke(mag, 4.0, Stroke::new(1.2, dim_c()));
             p.line_segment(
                 [pos2(mag.x + 3.0, mag.y + 3.0), pos2(mag.x + 6.5, mag.y + 6.5)],
                 Stroke::new(1.2, dim_c()),
             );
-            let edit_rect = Rect::from_center_size(
-                pos2(sr.center().x + 2.0, cy),
-                vec2(sr.width() - 44.0, 18.0),
+            let has_clear = !self.query.is_empty();
+            let eright = sr.right() - if has_clear { 20.0 } else { 8.0 };
+            let edit_rect = Rect::from_min_max(
+                pos2(sr.left() + 20.0, cy - 9.0),
+                pos2(eright.max(sr.left() + 26.0), cy + 9.0),
             );
+            let hint = if sw >= 118.0 {
+                "搜索符号 / 名称"
+            } else if sw >= 74.0 {
+                "搜索"
+            } else {
+                ""
+            };
             let before = self.query.clone();
             {
                 let q = &mut self.query;
@@ -840,7 +1083,7 @@ impl App {
                         egui::TextEdit::singleline(q)
                             .id(Id::new("search-edit"))
                             .frame(false)
-                            .hint_text(egui::RichText::new("搜索符号 / 名称").size(11.5).color(dim_c()))
+                            .hint_text(egui::RichText::new(hint).size(11.5).color(dim_c()))
                             .font(FontId::proportional(12.0))
                             .margin(vec2(1.0, 0.0)),
                     );
@@ -938,11 +1181,15 @@ impl App {
         multi: bool,
         seps: &[usize],
         checks: &[usize],
+        arrows: &[usize],
+        submenu: Option<usize>,
     ) -> Option<usize> {
         let font = FontId::proportional(12.5);
         let row_h = 22.0;
         let pad = 6.0;
         let sep_h = 9.0;
+        // 每一行的矩形（调用方据此把二级菜单对齐到某一行）
+        let mut rows: Vec<Rect> = vec![Rect::ZERO; items.len()];
 
         // 单列宽度：取最长项，夹在 90~150 之间
         let mut item_w = btn.width().max(90.0);
@@ -1006,6 +1253,8 @@ impl App {
         let pos = pos2(x, btn.bottom() + 5.0);
 
         let mut picked: Option<usize> = None;
+        // 鼠标是否停在带二级菜单的那一行上（用于悬停展开）
+        let mut hovered_sub = false;
         let mut rect_out = Rect::from_min_size(pos, vec2(w, h));
 
         egui::Area::new(Id::new("dd-menu"))
@@ -1042,6 +1291,7 @@ impl App {
                         pos2(rect.left() + 4.0 + c as f32 * item_w, y0 + line_y[r]),
                         vec2(item_w - 4.0, row_h),
                     );
+                    rows[i] = rr;
                     // 行尾分隔线
                     if cols == 1 && seps.contains(&r) {
                         let sy = y0 + line_y[r] + row_h + sep_h * 0.5;
@@ -1081,6 +1331,21 @@ impl App {
                         clip.line_segment([pos2(cx - 4.5, cy), pos2(cx - 1.0, cy + 3.5)], st);
                         clip.line_segment([pos2(cx - 1.0, cy + 3.5), pos2(cx + 5.0, cy - 4.0)], st);
                     }
+                    // 带二级菜单的行：右侧画一个指向右的小箭头（矢量画，避免缺字）
+                    if arrows.contains(&i) && !checks.contains(&i) {
+                        let cx = rr.right() - 9.0;
+                        let cy = rr.center().y;
+                        let st = Stroke::new(
+                            1.4,
+                            if on || resp.hovered() { blue() } else { dim_c() },
+                        );
+                        clip.line_segment([pos2(cx - 2.0, cy - 3.5), pos2(cx + 1.5, cy)], st);
+                        clip.line_segment([pos2(cx + 1.5, cy), pos2(cx - 2.0, cy + 3.5)], st);
+                    }
+                    // 悬停到该行即展开二级菜单
+                    if Some(i) == submenu && resp.hovered() {
+                        hovered_sub = true;
+                    }
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -1105,14 +1370,153 @@ impl App {
 
         self.dd_scroll = scroll;
         self.dd_popup = Some(rect_out);
+        self.dd_rows = rows;
+        // 悬停在带二级菜单的行上 → 展开（首次展开时刷新方案列表）
+        if hovered_sub && !self.scheme_open {
+            self.schemes = config::list_schemes();
+            self.scheme_open = true;
+        }
         picked
+    }
+
+    /// 「方案」二级菜单：从主页菜单的「方案」行向右展开，列出 data 目录下的 json 方案
+    fn scheme_menu(&mut self, ctx: &egui::Context, inner: Rect) -> Option<String> {
+        let anchor = self.dd_rows.get(7).copied().unwrap_or(Rect::ZERO);
+        if anchor == Rect::ZERO || self.dd_popup.is_none() {
+            return None;
+        }
+        let items = if self.schemes.is_empty() {
+            config::list_schemes()
+        } else {
+            self.schemes.clone()
+        };
+        let active = items.iter().position(|s| s == &self.scheme);
+
+        let font = FontId::proportional(12.5);
+        let row_h = 22.0;
+        let pad = 6.0;
+        let mut w = 110.0f32;
+        {
+            let probe = egui::Painter::new(
+                ctx.clone(),
+                egui::LayerId::background(),
+                Rect::EVERYTHING,
+            );
+            for it in &items {
+                let tw = probe
+                    .layout_no_wrap(it.clone(), font.clone(), text_c())
+                    .size()
+                    .x;
+                w = w.max(tw + 38.0);
+            }
+        }
+        let w = w.min(200.0);
+        let n = items.len().max(1);
+        let h = n as f32 * row_h + pad * 2.0;
+
+        let menu = self.dd_popup.unwrap_or(anchor);
+        // 优先贴在主页菜单右侧；右边放不下就翻到左侧
+        let mut x = menu.right() + 2.0;
+        if x + w > inner.right() - 2.0 {
+            x = menu.left() - w - 2.0;
+        }
+        x = x.max(inner.left() + 2.0);
+        let mut y = anchor.top() - pad;
+        y = y.clamp(inner.top() + 2.0, (inner.bottom() - h - 2.0).max(inner.top() + 2.0));
+        let pos = pos2(x, y);
+
+        let mut picked: Option<String> = None;
+        let mut out = Rect::from_min_size(pos, vec2(w, h));
+
+        egui::Area::new(Id::new("scheme-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                out = rect;
+                let p = ui.painter().clone();
+                p.rect_filled(
+                    rect.expand(3.0),
+                    Rounding::same(11.0),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, if dark() { 90 } else { 52 }),
+                );
+                p.rect(
+                    rect,
+                    Rounding::same(8.0),
+                    menu_bg(),
+                    Stroke::new(1.0, menu_border()),
+                );
+                if items.is_empty() {
+                    p.text(
+                        pos2(rect.left() + 10.0, rect.top() + pad + row_h * 0.5),
+                        Align2::LEFT_CENTER,
+                        "data 目录下没有方案",
+                        FontId::proportional(12.0),
+                        idle_c(),
+                    );
+                    return;
+                }
+                for (i, name) in items.iter().enumerate() {
+                    let rr = Rect::from_min_size(
+                        pos2(rect.left() + 4.0, rect.top() + pad + i as f32 * row_h),
+                        vec2(w - 8.0, row_h),
+                    );
+                    let resp = ui.interact(rr, Id::new(("scheme-row", i)), Sense::click());
+                    let on = Some(i) == active;
+                    if on {
+                        p.rect_filled(rr, Rounding::same(6.0), menu_active_bg());
+                    } else if resp.hovered() {
+                        p.rect_filled(rr, Rounding::same(6.0), menu_hover());
+                    }
+                    let shown = fit_label(&p, name, &font, w - 40.0);
+                    p.text(
+                        pos2(rr.left() + 9.0, rr.center().y),
+                        Align2::LEFT_CENTER,
+                        shown,
+                        font.clone(),
+                        if on { blue() } else { text_c() },
+                    );
+                    // 当前生效的方案：名字后面打勾
+                    if on {
+                        let cx = rr.right() - 12.0;
+                        let cy = rr.center().y;
+                        let st = Stroke::new(1.6, blue());
+                        p.line_segment([pos2(cx - 4.5, cy), pos2(cx - 1.0, cy + 3.5)], st);
+                        p.line_segment([pos2(cx - 1.0, cy + 3.5), pos2(cx + 5.0, cy - 4.0)], st);
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        picked = Some(name.clone());
+                    }
+                }
+            });
+
+        self.scheme_r = out;
+        picked
+    }
+
+    /// 帮助窗口：启动参数用法（模态浮窗，标题栏带 × 关闭）
+    fn help_window(&mut self, ctx: &egui::Context, _inner: Rect) {
+        let mut open = self.help_open;
+        egui::Window::new("启动参数帮助")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(430.0);
+                help_contents(ui);
+            });
+        self.help_open = open;
     }
 
     /// 设置面板：行列数、符号大小、打开目录 / 配置文件
     fn settings_panel(&mut self, ctx: &egui::Context, inner: Rect) {
         let w = 250.0;
         let h = 184.0;
-        // 贴在左侧，和“主页”按钮上下对齐
+        // 贴在左侧，和「菜单」按钮上下对齐
         let mut pos = pos2(self.dd_home_r.left().max(inner.left()), inner.top() + HEADER_H + 4.0);
         if pos.y + h > inner.bottom() {
             pos.y = (inner.bottom() - h).max(inner.top());
@@ -1272,14 +1676,14 @@ impl App {
                     y += 26.0;
                 }
 
-                // 第二个分隔线 + 最下面一排：程序目录 / 配置文件 / 符号文件
+                // 第二个分隔线 + 最下面一排：程序目录 / 配置文件 / 方案文件
                 p.line_segment(
                     [pos2(l - 4.0, y + 4.0), pos2(rgt + 2.0, y + 4.0)],
                     Stroke::new(1.0, menu_border()),
                 );
                 y += 10.0;
                 let bw = (rgt - l - 12.0) / 3.0;
-                let names = ["程序目录", "配置文件", "符号文件"];
+                let names = ["程序目录", "配置文件", "方案文件"];
                 let ids = ["s-dir", "s-cfg", "s-sym"];
                 for i in 0..3 {
                     let br =
@@ -1418,9 +1822,11 @@ impl App {
         let Some((at, sym, name)) = self.ctx_menu.clone() else {
             return;
         };
-        let w = 116.0;
+        let w = 132.0;
         let row_h = 26.0;
-        let h = 10.0 + row_h * 2.0;
+        let sep_h = 9.0;
+        // 三行菜单 + 一条分隔线（在「复制符号名」与「加入收藏」之间）
+        let h = 10.0 + row_h * 3.0 + sep_h;
         let mut pos = at;
         if pos.x + w > inner.right() - 6.0 {
             pos.x = inner.right() - 6.0 - w;
@@ -1433,9 +1839,12 @@ impl App {
 
         let fav = self.set.is_fav(&sym);
         let labels = [
-            "发送到剪贴板",
-            if fav { "取消收藏" } else { "添加到收藏夹" },
+            "复制 符号",
+            "复制 符号名",
+            if fav { "取消收藏" } else { "加入收藏" },
         ];
+        // 每行的 y 偏移：第二行之后插入一条分隔线
+        let row_y = |i: usize| -> f32 { 5.0 + i as f32 * row_h + if i >= 2 { sep_h } else { 0.0 } };
         let mut act: Option<u8> = None;
         let mut out = Rect::ZERO;
 
@@ -1459,7 +1868,7 @@ impl App {
                 );
                 for (i, lb) in labels.iter().enumerate() {
                     let rr = Rect::from_min_size(
-                        pos2(rect.left() + 4.0, rect.top() + 5.0 + i as f32 * row_h),
+                        pos2(rect.left() + 4.0, rect.top() + row_y(i)),
                         vec2(w - 8.0, row_h),
                     );
                     let resp = ui.interact(rr, Id::new(("ctx-row", i)), Sense::click());
@@ -1478,6 +1887,12 @@ impl App {
                         act = Some(i as u8);
                     }
                 }
+                // 分隔线：在「复制符号名」与「加入收藏」之间
+                let sy = rect.top() + row_y(2) - 3.0;
+                p.line_segment(
+                    [pos2(rect.left() + 7.0, sy), pos2(rect.right() - 7.0, sy)],
+                    Stroke::new(1.0, menu_border()),
+                );
             });
 
         self.ctx_r = out;
@@ -1489,6 +1904,12 @@ impl App {
                 self.ctx_menu = None;
             }
             Some(1) => {
+                // 复制符号名：与悬停框第二行一致的中文说明
+                win::set_clipboard(&name);
+                self.toast = Some((format!("已复制符号名 {}", name), Instant::now()));
+                self.ctx_menu = None;
+            }
+            Some(2) => {
                 let now = self.set.toggle_fav(&sym);
                 if self.fav && !now {
                     // 在收藏夹里取消收藏，立刻从列表里消失
@@ -1507,7 +1928,6 @@ impl App {
             }
             _ => {}
         }
-        let _ = name;
     }
 
     fn grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, area: Rect) {
@@ -1567,8 +1987,15 @@ impl App {
                 Id::new(("sym", self.cat, self.cur_sub(), self.page, self.set.cols, idx)),
                 Sense::click(),
             );
-            let e_name = self.shown[idx].first_name().to_owned();
             let sym = self.shown[idx].sym.clone();
+            // 悬停框第二行的中文说明（也用于右键「复制符号名」）
+            let mut nm: Vec<String> = Vec::new();
+            for n in self.shown[idx].names.iter().take(3) {
+                if !n.contains(" / ") {
+                    nm.push(n.clone());
+                }
+            }
+            let desc = nm.join(" / ");
             let fill = if resp.hovered() { hover_bg() } else { card() };
             let stroke = if resp.hovered() { blue() } else { border() };
             p.rect(r, Rounding::same(8.0), fill, Stroke::new(1.0, stroke));
@@ -1595,24 +2022,24 @@ impl App {
             if resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if !e_name.is_empty() {
-                // 悬停提示：第一行 Unicode 码位，下面是前几个名称（别名太多会撑爆提示框）
-                let mut nm: Vec<&str> = Vec::new();
-                for n in self.shown[idx].names.iter().take(3) {
-                    if !n.contains(" / ") {
-                        nm.push(n.as_str());
-                    }
+            {
+                // 悬停提示：tooltip_delay 已设为 0，鼠标一进入符号即刻弹出；
+                // 移到别的符号自动换内容，移出符号由 egui 自动收起。
+                let cp = self.shown[idx].cp.clone();
+                let fav_mark = self.set.is_fav(&sym);
+                let paths = self.cat_paths.get(&sym).cloned().unwrap_or_default();
+                let has_tip = !cp.is_empty() || !nm.is_empty() || !paths.is_empty();
+                if has_tip {
+                    let (hcp, hnm, hpaths) = (cp.clone(), nm.clone(), paths.clone());
+                    resp.clone().on_hover_ui(move |ui| {
+                        tip_contents(ui, &hcp, &hnm, fav_mark, &hpaths);
+                    });
                 }
-                let mut hint = format!("{}\n{}", self.shown[idx].cp, nm.join(" / "));
-                if self.set.is_fav(&sym) {
-                    hint.push_str("\n已收藏");
-                }
-                resp.clone().on_hover_text(hint);
             }
             if resp.secondary_clicked() {
-                // 右击：在光标处弹「复制 / 收藏」
+                // 右击：在光标处弹「复制符号 / 复制符号名 / 加入收藏」
                 let at = resp.interact_pointer_pos().unwrap_or(r.center());
-                ctx_hit = Some((at, sym.clone(), e_name.clone()));
+                ctx_hit = Some((at, sym.clone(), desc.clone()));
             }
             // 双击发送（默认）还是单击发送，由主页菜单里的「双击发送」决定
             let fire = if self.set.dbl {
@@ -1677,8 +2104,9 @@ impl App {
             x += 18.0;
         }
 
-        // 中间：将要接收符号的进程名（有图标就在前面放一枚）
-        let label = if self.proc_name.is_empty() {
+        // 中间：将要接收符号的进程名（有图标就在前面放一枚；没捕获到目标时连图标一起不画）
+        let no_target = self.proc_name.is_empty();
+        let label = if no_target {
             "未捕获目标窗口".to_string()
         } else {
             self.proc_name.clone()
@@ -1689,27 +2117,29 @@ impl App {
             .layout_no_wrap(shown.clone(), font.clone(), text_c())
             .size()
             .x;
-        let icon_w = if self.proc_icon.is_some() { 19.0 } else { 0.0 };
+        let icon_w = if self.proc_icon.is_some() && !no_target {
+            19.0
+        } else {
+            0.0
+        };
         let start = rect.center().x - (tw + icon_w) / 2.0;
-        if let Some(t) = &self.proc_icon {
-            let ir = Rect::from_center_size(pos2(start + 7.5, cy), vec2(15.0, 15.0));
-            p.image(
-                t.id(),
-                ir,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+        if !no_target {
+            if let Some(t) = &self.proc_icon {
+                let ir = Rect::from_center_size(pos2(start + 7.5, cy), vec2(15.0, 15.0));
+                p.image(
+                    t.id(),
+                    ir,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
         }
         p.text(
             pos2(start + icon_w, cy),
             Align2::LEFT_CENTER,
             shown,
             font.clone(),
-            if self.proc_name.is_empty() {
-                idle_c()
-            } else {
-                dim_c()
-            },
+            if no_target { idle_c() } else { dim_c() },
         );
 
         let right_txt = match &self.toast {
@@ -1792,6 +2222,8 @@ impl eframe::App for App {
         if !win::hwnd_valid() {
             if let Some(h) = win::find_self("WindInput_Symbol") {
                 self.hwnd = h;
+                // 此刻 hwnd 才有效：把配置里的置顶值真正套用一次
+                win::set_topmost(self.set.topmost);
             }
         }
         if win::hwnd_valid() && !self.positioned {
@@ -1921,38 +2353,62 @@ impl eframe::App for App {
         // Esc：有关着的东西先关（下拉/右键菜单/设置面板），都没有就退出程序。
         // 隐藏面板走显隐热键或主页菜单；录制热键时 Esc 只取消录制，不往下走。
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !self.hk_armed {
-            if self.dd_open.take().is_some() {
+            if self.scheme_open {
+                self.scheme_open = false;
+            } else if self.dd_open.take().is_some() {
                 self.dd_popup = None;
             } else if self.ctx_menu.take().is_some() {
                 self.ctx_r = Rect::ZERO;
             } else if self.settings_open {
                 self.settings_open = false;
+            } else if self.help_open {
+                self.help_open = false;
             } else {
                 self.save();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
 
-        // 1 / 2 / 3：打开主页菜单、一级分类、二级分类（搜索框有焦点时不抢键）
+        // 1：切换爱心（常用 / 收藏夹）；2 / 3：打开一级、二级分类（搜索框有焦点时不抢键）
         let editing = ctx.memory(|m| m.focused().is_some());
         if !editing && !self.hk_armed && !self.collapsed {
-            for (key, which) in [
-                (egui::Key::Num1, 2u8),
-                (egui::Key::Num2, 0u8),
-                (egui::Key::Num3, 1u8),
-            ] {
+            if ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
+                self.toggle_fav();
+                self.dd_open = None;
+                self.dd_popup = None;
+                self.scheme_open = false;
+                if self.settings_open {
+                    self.settings_open = false;
+                }
+                ctx.request_repaint();
+            }
+            for (key, which) in [(egui::Key::Num2, 0u8), (egui::Key::Num3, 1u8)] {
                 if ctx.input(|i| i.key_pressed(key)) {
                     self.dd_open = if self.dd_open == Some(which) {
                         None
                     } else {
                         Some(which)
                     };
-                    // 一级 / 二级菜单打开时把选中项滚到中间，主页菜单从头显示
-                    self.dd_scroll = if which == 2 { 0.0 } else { -1.0 };
+                    self.dd_scroll = -1.0;
+                    self.scheme_open = false;
                     if self.settings_open {
                         self.settings_open = false;
                     }
                     ctx.request_repaint();
+                }
+            }
+        }
+
+        // 「方案」二级菜单是悬停展开的：鼠标离开「方案」行与二级菜单后自动收起
+        if self.scheme_open && self.dd_open == Some(2) {
+            if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                let on_row = self
+                    .dd_rows
+                    .get(7)
+                    .map(|r| r.expand(3.0).contains(pos))
+                    .unwrap_or(false);
+                if !on_row && !self.scheme_r.expand(3.0).contains(pos) {
+                    self.scheme_open = false;
                 }
             }
         }
@@ -1966,10 +2422,12 @@ impl eframe::App for App {
                     .unwrap_or(false)
                     || self.dd_cat_r.expand(1.0).contains(pos)
                     || self.dd_sub_r.expand(1.0).contains(pos)
-                    || self.dd_home_r.expand(1.0).contains(pos);
+                    || self.dd_home_r.expand(1.0).contains(pos)
+                    || (self.scheme_open && self.scheme_r.expand(2.0).contains(pos));
                 if !inside {
                     self.dd_open = None;
                     self.dd_popup = None;
+                    self.scheme_open = false;
                     // 关闭下拉的这次点击不再传给符号网格，否则会顺手打出一个符号
                     self.swallow_click = true;
                 }
@@ -2011,6 +2469,7 @@ impl eframe::App for App {
         if self.collapsed {
             self.grid_open = false;
             self.ctx_menu = None;
+            self.scheme_open = false;
         }
 
         if self.dd_open.is_none() && ctx.input(|i| i.raw_scroll_delta.y.abs() > 8.0) {
@@ -2096,25 +2555,32 @@ impl eframe::App for App {
                 if let Some(which) = self.dd_open {
                     let bottom = inner.bottom() - FOOTER_H - 2.0;
                     if which == 2 {
-                        // 主页菜单：常用符号 ┃ 复位位置 / 剪贴板 / 双击发送 / 深浅色 ┃ 设置
+                        // 主页菜单：常用 / 收藏夹 ┃ 复位位置 / 深浅色 ┃ 剪贴板 / 双击发送 / 置顶 ┃ 方案 / 帮助 / 设置…
                         let items = vec![
                             "常用符号".to_string(),
+                            "收藏夹".to_string(),
                             "复位位置".to_string(),
-                            "剪贴板".to_string(),
-                            "双击发送".to_string(),
                             if dark() {
                                 "浅色模式".to_string()
                             } else {
                                 "深色模式".to_string()
                             },
+                            "剪贴板".to_string(),
+                            "双击发送".to_string(),
+                            "置顶".to_string(),
+                            "方案".to_string(),
+                            "帮助".to_string(),
                             "设置…".to_string(),
                         ];
                         let mut checks = Vec::new();
                         if self.set.clipboard {
-                            checks.push(2);
+                            checks.push(4);
                         }
                         if self.set.dbl {
-                            checks.push(3);
+                            checks.push(5);
+                        }
+                        if self.set.topmost {
+                            checks.push(6);
                         }
                         if let Some(i) = self.dd_menu(
                             ctx,
@@ -2124,11 +2590,22 @@ impl eframe::App for App {
                             bottom,
                             inner,
                             false,
-                            &[0, 4],
+                            &[1, 3, 6],
                             &checks,
+                            &[7],
+                            Some(7),
                         ) {
+                            if i == 7 {
+                                // 「方案」：悬停即展开二级菜单（在 dd_menu 里处理）；
+                                // 点击时保持展开，不再切换，免得点一下就收起
+                                if !self.scheme_open {
+                                    self.schemes = config::list_schemes();
+                                    self.scheme_open = true;
+                                }
+                            } else {
                             self.dd_open = None;
                             self.dd_popup = None;
+                            self.scheme_open = false;
                             match i {
                                 0 => {
                                     self.home = true;
@@ -2140,6 +2617,19 @@ impl eframe::App for App {
                                     self.need_save = true;
                                 }
                                 1 => {
+                                    // 收藏夹：与左上角红心等效，直接切到收藏视图
+                                    self.fav = true;
+                                    self.home = false;
+                                    self.set.fav = true;
+                                    self.set.home = false;
+                                    if !self.query.is_empty() {
+                                        self.query.clear();
+                                    }
+                                    self.page = 0;
+                                    self.dirty = true;
+                                    self.need_save = true;
+                                }
+                                2 => {
                                     // 复位位置：回到右下角
                                     let ppp = ctx.pixels_per_point();
                                     win::place_bottom_right(
@@ -2151,15 +2641,7 @@ impl eframe::App for App {
                                     self.set.pos = None;
                                     self.need_save = true;
                                 }
-                                2 => {
-                                    self.set.clipboard = !self.set.clipboard;
-                                    self.need_save = true;
-                                }
                                 3 => {
-                                    self.set.dbl = !self.set.dbl;
-                                    self.need_save = true;
-                                }
-                                4 => {
                                     let on = !dark();
                                     set_dark(on);
                                     self.set.dark = on;
@@ -2167,9 +2649,28 @@ impl eframe::App for App {
                                     self.need_save = true;
                                     ctx.request_repaint();
                                 }
+                                4 => {
+                                    self.set.clipboard = !self.set.clipboard;
+                                    self.need_save = true;
+                                }
+                                5 => {
+                                    self.set.dbl = !self.set.dbl;
+                                    self.need_save = true;
+                                }
+                                6 => {
+                                    self.set.topmost = !self.set.topmost;
+                                    win::set_topmost(self.set.topmost);
+                                    self.need_save = true;
+                                }
+                                8 => {
+                                    self.help_open = true;
+                                    self.settings_open = false;
+                                }
                                 _ => {
                                     self.settings_open = true;
+                                    self.help_open = false;
                                 }
+                            }
                             }
                         }
                     } else {
@@ -2181,7 +2682,7 @@ impl eframe::App for App {
                             (items, active, self.dd_sub_r)
                         };
                         if let Some(i) =
-                            self.dd_menu(ctx, btn, &items, active, bottom, inner, which == 1, &[], &[])
+                            self.dd_menu(ctx, btn, &items, active, bottom, inner, which == 1, &[], &[], &[], None)
                         {
                             if which == 0 {
                                 self.cat = i;
@@ -2208,9 +2709,23 @@ impl eframe::App for App {
                     }
                 }
 
+                // 「方案」二级菜单：贴在主页菜单的「方案」行右侧
+                if self.dd_open == Some(2) && self.scheme_open {
+                    if let Some(name) = self.scheme_menu(ctx, inner) {
+                        self.scheme_open = false;
+                        self.dd_open = None;
+                        self.dd_popup = None;
+                        self.switch_scheme(&name);
+                    }
+                }
+
                 // 设置面板（独立图层，浮在最上面）
                 if self.settings_open {
                     self.settings_panel(ctx, inner);
+                }
+                // 帮助窗口（启动参数用法）
+                if self.help_open {
+                    self.help_window(ctx, inner);
                 }
                 // 网格大小菜单
                 if self.grid_open {
@@ -2319,6 +2834,77 @@ fn fit_label(p: &egui::Painter, text: &str, font: &FontId, max: f32) -> String {
     format!("{}…", s)
 }
 
+/// 帮助窗口正文：启动参数用法
+fn help_line(ui: &mut egui::Ui, s: &str) {
+    ui.label(egui::RichText::new(s).monospace().size(12.0));
+}
+
+fn help_contents(ui: &mut egui::Ui) {
+    ui.label(egui::RichText::new("启动时可以带 0~2 个参数，直接打开指定分类：").size(13.0));
+    ui.add_space(4.0);
+    help_line(ui, "WindInput_Symbol.exe [一级分类名] [二级分类名]");
+    ui.add_space(6.0);
+
+    ui.label(egui::RichText::new("只传一个参数").size(13.0).strong());
+    help_line(ui, "  ALL      显示全部符号");
+    help_line(ui, "  FAV      显示收藏夹");
+    help_line(ui, "  USED     显示常用符号");
+    help_line(ui, "  文字数理  打开该一级分类（二级默认为全部）");
+    help_line(ui, "  标点符号  打开第一个含此二级分类的一级分类");
+    ui.add_space(6.0);
+
+    ui.label(egui::RichText::new("传两个参数").size(13.0).strong());
+    help_line(ui, "  WindInput_Symbol.exe Emoji表情 笑脸与情感");
+    help_line(ui, "  → 直接定位到该一级下的该二级分类");
+    ui.add_space(6.0);
+
+    ui.label(
+        egui::RichText::new("分类名按当前方案（菜单 → 方案）里的名字，精确匹配优先、也支持部分匹配；")
+            .size(11.0)
+            .color(dim_c()),
+    );
+    ui.label(
+        egui::RichText::new("参数只在启动时生效，不改变已保存的默认视图。")
+            .size(11.0)
+            .color(dim_c()),
+    );
+}
+
+/// 提示框内容：Unicode 与分类用 11px，名称 13px，全部居中
+fn tip_contents(ui: &mut egui::Ui, cp: &str, names: &[String], fav: bool, paths: &[String]) {
+    ui.vertical_centered(|ui| {
+        if !cp.is_empty() {
+            ui.label(egui::RichText::new(cp).size(11.0).color(dim_c()));
+        }
+        if !names.is_empty() {
+            ui.label(egui::RichText::new(names.join(" / ")).size(13.0));
+        }
+        if fav {
+            ui.label(egui::RichText::new("已收藏").size(11.0).color(dim_c()));
+        }
+        for p in paths {
+            ui.label(egui::RichText::new(p).size(11.0).color(dim_c()));
+        }
+    });
+}
+
+/// 符号 → 所属分类路径（一级>二级）。同一符号可挂在多个二级分类下，按配置顺序保留。
+fn build_cat_paths(cfg: &Config) -> HashMap<String, Vec<String>> {
+    let mut m: HashMap<String, Vec<String>> = HashMap::new();
+    for c in &cfg.cats {
+        for s in &c.subs {
+            let path = format!("{}>{}", c.name, s.name);
+            for e in &s.entries {
+                let v = m.entry(e.sym.clone()).or_default();
+                if !v.iter().any(|p| p == &path) {
+                    v.push(path.clone());
+                }
+            }
+        }
+    }
+    m
+}
+
 /// 全部符号：按符号本体去重（配置里同一符号可能出现在多个分类）
 fn dedup_entries(all: &[Entry]) -> Vec<Entry> {
     let mut seen = std::collections::HashSet::new();
@@ -2406,6 +2992,8 @@ fn apply_visuals(ctx: &egui::Context, d: bool) {
     v.selection.bg_fill = blue().gamma_multiply(0.42);
     v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
     ctx.set_visuals(v);
+    // 符号悬停提示即刻弹出：tooltip 延迟设为 0，鼠标一进入就显示（原生 0.5s 太慢）
+    ctx.style_mut(|s| s.interaction.tooltip_delay = 0.0);
 }
 
 /// 中文字体（页签/胶囊/状态条都是中文）：直接读系统完整字体，
