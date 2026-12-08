@@ -23,7 +23,7 @@ Windows 符号输入浮窗：5102 个符号双击即打进任何窗口，emoji �
 
 ## 使用
 
-到 [Releases](https://github.com/100730088/WindInput_Symbol/releases) 下载最新一版的 zip（当前 `WindInput_Symbol_v1.1.zip`），解压后保持 `config.json` 与 `data/` 同级，双击 `WindInput_Symbol.exe` 即可。
+到 [Releases](https://github.com/100730088/WindInput_Symbol/releases) 下载最新一版的 zip（当前 `WindInput_Symbol_v1.1.1.zip`），解压后保持 `config.json` 与 `data/` 同级，双击 `WindInput_Symbol.exe` 即可。
 
 ### 启动参数
 
