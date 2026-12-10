@@ -100,10 +100,11 @@ fn ink() -> (f32, f32, f32) {
 
 // ---------- 尺寸 ----------
 /// 窗口宽度的下限：顶栏压到最紧（搜索框 48、一级 40、二级 46）还能排下的宽度
-/// （含左右各 13px 的阴影/描边/内边距）。再窄就没法放了。
-const MIN_W: f32 = 415.0;
-const H_COLLAPSED: f32 = 54.0;
-const SHADOW: f32 = 6.0;
+/// （含左右各 6.5px 的描边/内边距）。再窄就没法放了。
+const MIN_W: f32 = 402.0;
+const H_COLLAPSED: f32 = 41.0;
+/// 面板贴满窗口，只留 0.5px 让 1px 描边不被裁掉
+const EDGE: f32 = 0.5;
 const PAD: f32 = 6.0;
 const HEADER_H: f32 = 26.0;
 const FOOTER_H: f32 = 18.0;
@@ -114,10 +115,10 @@ const CELL: f32 = 40.0;
 const GAP: f32 = 4.0;
 const CHIP_H: f32 = 22.0;
 const CHIP_GAP: f32 = 6.0;
-/// 上下的固定开销：阴影 2×SHADOW + 描边 2 + 内边距 2×PAD + 标题栏 + 间隙 + 页脚
-const FRAME_V: f32 = 2.0 * (SHADOW + 1.0 + PAD) + HEADER_H + HEAD_GAP + FOOTER_H + FOOT_GAP;
-/// 左右的固定开销同 SHADOW/PAD，另留 6 的余量
-const FRAME_H: f32 = 2.0 * (SHADOW + 1.0 + PAD) + 6.0;
+/// 上下的固定开销：描边余量 2×EDGE + 内边距 2×PAD + 标题栏 + 间隙 + 页脚
+const FRAME_V: f32 = 2.0 * (EDGE + PAD) + HEADER_H + HEAD_GAP + FOOTER_H + FOOT_GAP;
+/// 左右的固定开销同 EDGE/PAD，另留 6 的余量
+const FRAME_H: f32 = 2.0 * (EDGE + PAD) + 6.0;
 
 /// 主页菜单里带二级菜单的两行的下标（二级菜单以这两行为锚点向右展开）
 const MODE_ROW: usize = 5;
@@ -699,23 +700,6 @@ impl App {
 
     // ---------------- 绘制辅助 ----------------
 
-    fn paint_shadow(&self, ui: &egui::Ui, panel: Rect) {
-        let p = ui.painter();
-        for i in (1..=9).rev() {
-            let t = i as f32 / 9.0;
-            let grow = t * 9.0;
-            // 深色面板需要更重的投影才看得出悬浮感
-            let base = if dark() { 30.0 } else { 14.0 };
-            let a = (base * (1.0 - t).powi(2)) as u8;
-            let col = if dark() {
-                Color32::from_rgba_unmultiplied(0, 0, 0, a)
-            } else {
-                Color32::from_rgba_unmultiplied(0x20, 0x28, 0x33, a)
-            };
-            p.rect_filled(panel.expand(grow), Rounding::same(12.0 + grow), col);
-        }
-    }
-
     fn chevron(&self, p: &egui::Painter, c: egui::Pos2, size: f32, left: bool, col: Color32) {
         let s = if left { -1.0 } else { 1.0 };
         let a = pos2(c.x - size * 0.28 * s, c.y - size * 0.5);
@@ -1280,12 +1264,6 @@ impl App {
                 let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
                 rect_out = rect;
                 let p = ui.painter().clone();
-                // 阴影 + 卡片
-                p.rect_filled(
-                    rect.expand(3.0),
-                    Rounding::same(11.0),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, if dark() { 90 } else { 52 }),
-                );
                 p.rect(
                     rect,
                     Rounding::same(8.0),
@@ -1453,11 +1431,6 @@ impl App {
                 let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
                 out = rect;
                 let p = ui.painter().clone();
-                p.rect_filled(
-                    rect.expand(3.0),
-                    Rounding::same(11.0),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, if dark() { 90 } else { 52 }),
-                );
                 p.rect(
                     rect,
                     Rounding::same(8.0),
@@ -1578,11 +1551,6 @@ impl App {
                 let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
                 out = rect;
                 let p = ui.painter().clone();
-                p.rect_filled(
-                    rect.expand(3.0),
-                    Rounding::same(11.0),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, if dark() { 90 } else { 52 }),
-                );
                 p.rect(
                     rect,
                     Rounding::same(10.0),
@@ -1806,11 +1774,6 @@ impl App {
                 let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
                 out = rect;
                 let p = ui.painter().clone();
-                p.rect_filled(
-                    rect.expand(3.0),
-                    Rounding::same(11.0),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, if dark() { 90 } else { 52 }),
-                );
                 p.rect(
                     rect,
                     Rounding::same(10.0),
@@ -1895,11 +1858,6 @@ impl App {
                 let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
                 out = rect;
                 let p = ui.painter().clone();
-                p.rect_filled(
-                    rect.expand(3.0),
-                    Rounding::same(11.0),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, if dark() { 90 } else { 52 }),
-                );
                 p.rect(
                     rect,
                     Rounding::same(8.0),
@@ -2590,15 +2548,14 @@ impl eframe::App for App {
             .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 let full = ui.max_rect();
-                let panel = full.shrink(SHADOW).shrink(1.0);
-                self.paint_shadow(ui, panel);
+                let panel = full.shrink(EDGE);
                 ui.painter().rect_filled(panel, Rounding::same(12.0), bg());
                 ui.painter()
                     .rect_stroke(panel, Rounding::same(12.0), Stroke::new(1.0, border()));
 
                 let inner = panel.shrink(PAD);
                 let band = Rect::from_min_max(
-                    pos2(panel.left(), panel.top() - 6.0),
+                    pos2(panel.left(), full.top()),
                     pos2(panel.right(), inner.top()),
                 );
                 self.drag_area(ui, band, "top-band");
@@ -3094,6 +3051,9 @@ fn apply_visuals(ctx: &egui::Context, d: bool) {
     v.window_fill = card();
     v.window_stroke = Stroke::new(1.0, border());
     v.window_rounding = Rounding::same(8.0);
+    // 彻底关掉原生 tooltip / 菜单阴影（自定义弹层也已去掉手绘阴影）
+    v.window_shadow = egui::Shadow::NONE;
+    v.popup_shadow = egui::Shadow::NONE;
     v.widgets.noninteractive.bg_fill = card();
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border());
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, text_c());
