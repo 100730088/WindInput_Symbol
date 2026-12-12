@@ -1527,8 +1527,31 @@ impl App {
 
     /// 设置面板：行列数、符号大小、打开目录 / 配置文件
     fn settings_panel(&mut self, ctx: &egui::Context, inner: Rect) {
-        let w = 250.0;
-        let h = 184.0;
+        // 尺寸按内容推导：高 = 标题块 + 行数×行距 + 分隔线区 + 底部按钮 + 下留白
+        let pad_l: f32 = 14.0;
+        let pad_r: f32 = 12.0;
+        let row_step: f32 = 26.0;
+        let h = (40.0 + 4.0 * row_step + 10.0 + 24.0 + 6.0).ceil(); // 3 步进行 + 1 热键行
+        // 宽 = 各行的最大所需宽度：stepper(标签+控件) / 热键(标签+值) / 三等分按钮
+        let step_labels = ["每行列数", "显示行数", "符号大小"];
+        let label_max = widest(
+            ctx,
+            &[step_labels[0], step_labels[1], step_labels[2], "显隐热键"],
+            12.5,
+        );
+        let stepper_w = pad_l + label_max + 20.0 + 96.0 + pad_r;
+        let hotkey_w = pad_l
+            + 72.0
+            + widest(
+                ctx,
+                &["按下组合键…", "未设置", "Ctrl+Shift+Alt+X"],
+                11.5,
+            )
+            + 30.0
+            + pad_r;
+        let btn_text_max = widest(ctx, &["程序目录", "配置文件", "方案文件"], 11.5);
+        let btn_w = pad_l + 3.0 * (btn_text_max + 10.0) + 12.0 + pad_r;
+        let w = stepper_w.max(hotkey_w).max(btn_w).ceil();
         // 贴在左侧，和「菜单」按钮上下对齐
         let mut pos = pos2(self.dd_home_r.left().max(inner.left()), inner.top() + HEADER_H + 4.0);
         if pos.y + h > inner.bottom() {
@@ -1753,8 +1776,13 @@ impl App {
 
     /// 网格大小菜单：点标题栏的 “13 × 6” 弹出，边点边生效
     fn grid_menu(&mut self, ctx: &egui::Context, inner: Rect) {
-        let w = 160.0;
-        let h = 72.0;
+        // 尺寸按内容推导：高 = 上留白 + 行数×行距 + 下留白；宽 = 标签 + 控件区 + 左右边距
+        let pad_l: f32 = 14.0;
+        let pad_r: f32 = 12.0;
+        let row_step: f32 = 26.0;
+        let h = (12.0 + 2.0 * row_step + 8.0).ceil(); // 列数、行数两行
+        let label_max = widest(ctx, &["列数", "行数"], 12.5);
+        let w = (pad_l + label_max + 20.0 + 96.0 + pad_r).ceil();
         let mut pos = pos2(self.grid_btn_r.right() - w, self.grid_btn_r.bottom() + 5.0);
         pos.x = pos.x.max(inner.left() + 4.0);
         if pos.y + h > inner.bottom() - 2.0 {
@@ -1825,9 +1853,16 @@ impl App {
         let Some((at, sym, name)) = self.ctx_menu.clone() else {
             return;
         };
-        let w = 132.0;
+        let fav = self.set.is_fav(&sym);
+        let labels = [
+            "复制 符号",
+            "复制 符号名",
+            if fav { "取消收藏" } else { "加入收藏" },
+        ];
+        // 尺寸按内容推导：宽 = 最长一行文字 + 文字左右留白；高 = 行数×行距 + 分隔线 + 上下留白
         let row_h = 26.0;
         let sep_h = 9.0;
+        let w = (26.0 + widest(ctx, &labels, 12.5)).ceil();
         // 三行菜单 + 一条分隔线（在「复制符号名」与「加入收藏」之间）
         let h = 10.0 + row_h * 3.0 + sep_h;
         let mut pos = at;
@@ -1840,12 +1875,6 @@ impl App {
         pos.x = pos.x.max(inner.left() + 6.0);
         pos.y = pos.y.max(inner.top() + 6.0);
 
-        let fav = self.set.is_fav(&sym);
-        let labels = [
-            "复制 符号",
-            "复制 符号名",
-            if fav { "取消收藏" } else { "加入收藏" },
-        ];
         // 每行的 y 偏移：第二行之后插入一条分隔线
         let row_y = |i: usize| -> f32 { 5.0 + i as f32 * row_h + if i >= 2 { sep_h } else { 0.0 } };
         let mut act: Option<u8> = None;
@@ -2870,6 +2899,28 @@ fn key_to_vk(k: egui::Key) -> Option<u32> {
         }
     };
     Some(vk)
+}
+
+/// 测量一段文本在当前字体下不换行时的像素宽度（按内容推导弹层尺寸用）
+fn text_w(ctx: &egui::Context, text: &str, size: f32) -> f32 {
+    ctx.fonts(|f| {
+        f.layout(
+            text.to_string(),
+            FontId::proportional(size),
+            Color32::WHITE,
+            f32::INFINITY,
+        )
+        .size()
+        .x
+    })
+}
+
+/// 一组文本里最宽的那段的像素宽度
+fn widest(ctx: &egui::Context, texts: &[&str], size: f32) -> f32 {
+    texts
+        .iter()
+        .map(|s| text_w(ctx, s, size))
+        .fold(0.0f32, f32::max)
 }
 
 /// 超宽文本截断成「前若干字 + …」
