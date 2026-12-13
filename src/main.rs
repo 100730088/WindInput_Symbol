@@ -320,6 +320,8 @@ struct App {
 
     glyphs: Option<glyph::GlyphRenderer>,
     tex: HashMap<String, egui::TextureHandle>,
+    /// 纹理的插入顺序，容量到达上限时淘汰最早的一批（而不是整批清空）
+    tex_order: Vec<String>,
     all_total: usize,
 
     hwnd: HWND,
@@ -430,6 +432,7 @@ impl App {
             cat_paths,
             glyphs: glyph::GlyphRenderer::new(),
             tex: HashMap::new(),
+            tex_order: Vec::new(),
             all_total: 0,
             hwnd: HWND(std::ptr::null_mut()),
             positioned: false,
@@ -582,7 +585,7 @@ impl App {
             self.set.sub_all = 0;
         }
         self.page = 0;
-        self.tex.clear();
+        self.clear_tex();
         self.dirty = true;
         self.need_save = true;
         self.toast = Some((format!("方案：{}", name), Instant::now()));
@@ -742,8 +745,16 @@ impl App {
         p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
     }
 
+    /// 彻底清空纹理缓存（方案 / 字号 / 主题变化时，旧纹理全部作废）
+    fn clear_tex(&mut self) {
+        self.tex.clear();
+        self.tex_order.clear();
+    }
+
     /// 贴图：按需渲染并缓存彩色字形
     fn glyph_tex(&mut self, ctx: &egui::Context, sym: &str) -> Option<TextureId> {
+        const TEX_LIMIT: usize = 1500;
+        const TEX_EVICT: usize = 128;
         let ppp = ctx.pixels_per_point().max(1.0);
         let size_px = ((self.set.glyph_px * ppp * 1.7).ceil() as u32).clamp(24, 128);
         // 主题也算进缓存键：深浅两套墨水色各自一份纹理，切换时不会串色
@@ -768,10 +779,15 @@ impl App {
         };
         let h = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
         let id = h.id();
-        if self.tex.len() > 1500 {
-            self.tex.clear();
+        // 到达上限时只淘汰最早插入的一批，避免整批清空导致翻页卡顿尖峰
+        if self.tex.len() >= TEX_LIMIT {
+            let n = TEX_EVICT.min(self.tex_order.len());
+            for old in self.tex_order.drain(..n) {
+                self.tex.remove(&old);
+            }
         }
-        self.tex.insert(key, h);
+        self.tex.insert(key.clone(), h);
+        self.tex_order.push(key);
         Some(id)
     }
 
@@ -1747,7 +1763,7 @@ impl App {
             let v = (self.set.glyph_px + d_px).clamp(14.0, 40.0);
             if (v - self.set.glyph_px).abs() > 0.1 {
                 self.set.glyph_px = v;
-                self.tex.clear();
+                self.clear_tex();
                 self.need_save = true;
             }
         }
@@ -2015,14 +2031,6 @@ impl App {
                 Sense::click(),
             );
             let sym = self.shown[idx].sym.clone();
-            // 悬停框第二行的中文说明（也用于右键「复制符号名」）
-            let mut nm: Vec<String> = Vec::new();
-            for n in self.shown[idx].names.iter().take(3) {
-                if !n.contains(" / ") {
-                    nm.push(n.clone());
-                }
-            }
-            let desc = nm.join(" / ");
             let fill = if resp.hovered() { hover_bg() } else { card() };
             let stroke = if resp.hovered() { blue() } else { border() };
             p.rect(r, Rounding::same(8.0), fill, Stroke::new(1.0, stroke));
@@ -2048,25 +2056,24 @@ impl App {
             }
             if resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            {
                 // 悬停提示：tooltip_delay 已设为 0，鼠标一进入符号即刻弹出；
                 // 移到别的符号自动换内容，移出符号由 egui 自动收起。
+                // 只有真正悬停的这 1 个符号才构造/克隆这些字段，别让整页符号每帧都白做一遍。
+                let nm = tip_names(&self.shown[idx].names);
                 let cp = self.shown[idx].cp.clone();
                 let fav_mark = self.set.is_fav(&sym);
                 let paths = self.cat_paths.get(&sym).cloned().unwrap_or_default();
-                let has_tip = !cp.is_empty() || !nm.is_empty() || !paths.is_empty();
-                if has_tip {
-                    let (hcp, hnm, hpaths) = (cp.clone(), nm.clone(), paths.clone());
+                if !cp.is_empty() || !nm.is_empty() || !paths.is_empty() {
                     resp.clone().on_hover_ui(move |ui| {
-                        tip_contents(ui, &hcp, &hnm, fav_mark, &hpaths);
+                        tip_contents(ui, &cp, &nm, fav_mark, &paths);
                     });
                 }
             }
             if resp.secondary_clicked() {
                 // 右击：在光标处弹「复制符号 / 复制符号名 / 加入收藏」
                 let at = resp.interact_pointer_pos().unwrap_or(r.center());
-                ctx_hit = Some((at, sym.clone(), desc.clone()));
+                let desc = tip_names(&self.shown[idx].names).join(" / ");
+                ctx_hit = Some((at, sym.clone(), desc));
             }
             // 双击发送（默认）还是单击发送，由主页菜单里的「双击发送」决定
             let fire = if self.set.dbl {
@@ -2705,7 +2712,7 @@ impl eframe::App for App {
                                     let on = !dark();
                                     set_dark(on);
                                     self.set.dark = on;
-                                    self.tex.clear(); // 字形纹理按主题重画
+                                    self.clear_tex(); // 字形纹理按主题重画
                                     self.need_save = true;
                                     ctx.request_repaint();
                                 }
@@ -2987,6 +2994,16 @@ fn help_contents(ui: &mut egui::Ui) {
 }
 
 /// 提示框内容：Unicode 与分类用 11px，名称 13px，全部居中
+/// 悬停提示与右键「复制符号名」共用的名称列表：最多取 3 条，跳过形如「A / B」的合并项
+fn tip_names(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .take(3)
+        .filter(|n| !n.contains(" / "))
+        .cloned()
+        .collect()
+}
+
 fn tip_contents(ui: &mut egui::Ui, cp: &str, names: &[String], fav: bool, paths: &[String]) {
     ui.vertical_centered(|ui| {
         if !cp.is_empty() {
@@ -3143,15 +3160,5 @@ fn install_fonts(ctx: &egui::Context) {
             break;
         }
     }
-    fonts
-        .families
-        .get_mut(&egui::FontFamily::Proportional)
-        .unwrap()
-        .insert(0, "cjk".to_owned());
-    fonts
-        .families
-        .get_mut(&egui::FontFamily::Monospace)
-        .unwrap()
-        .push("cjk".to_owned());
     ctx.set_fonts(fonts);
 }
