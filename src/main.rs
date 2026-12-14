@@ -44,6 +44,10 @@ fn bg() -> Color32 {
 fn card() -> Color32 {
     theme!((0xFF, 0xFF, 0xFF), (0x2A, 0x2F, 0x37))
 }
+/// egui 原生浮层（悬停提示框、帮助/配置错误窗口）的背景
+fn popup_bg() -> Color32 {
+    theme!((0xFF, 0xFF, 0xFF), (0x1F, 0x23, 0x29))
+}
 fn border() -> Color32 {
     theme!((0xE2, 0xE6, 0xEB), (0x3B, 0x42, 0x4B))
 }
@@ -3116,7 +3120,7 @@ fn apply_visuals(ctx: &egui::Context, d: bool) {
     };
     v.override_text_color = Some(text_c());
     v.panel_fill = Color32::TRANSPARENT;
-    v.window_fill = card();
+    v.window_fill = popup_bg();
     v.window_stroke = Stroke::new(1.0, border());
     v.window_rounding = Rounding::same(8.0);
     // 彻底关掉原生 tooltip / 菜单阴影（自定义弹层也已去掉手绘阴影）
