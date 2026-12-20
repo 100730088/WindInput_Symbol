@@ -23,7 +23,7 @@ Windows 符号输入浮窗：5102 个符号双击即打进任何窗口，emoji �
 
 ## 使用
 
-到 [Releases](https://github.com/100730088/WindInput_Symbol/releases) 下载最新一版的 zip（当前 `WindInput_Symbol_v1.1.5.zip`），解压后保持 `config.json` 与 `data/` 同级，双击 `WindInput_Symbol.exe` 即可。
+到 [Releases](https://github.com/100730088/WindInput_Symbol/releases) 下载最新一版的 zip（当前 `WindInput_Symbol_v1.1.6.zip`），解压后保持 `config.json` 与 `data/` 同级，双击 `WindInput_Symbol.exe` 即可。本仓库的 `Releases\` 目录就是已解压好的自包含运行单元，整个拷走即可运行；`dist\` 里是历版 zip 归档。
 
 ### 启动参数
 
@@ -43,7 +43,7 @@ WindInput_Symbol.exe [一级分类名] [二级分类名]
 cargo build --release
 ```
 
-产物在 `target\release\windinput_symbol.exe`，改名 `WindInput_Symbol.exe` 放到含 `data\` 与 `config.json` 的目录运行（仓库里都自带了）。
+产物在 `target\release\windinput_symbol.exe`，改名 `WindInput_Symbol.exe` 覆盖到 `Releases\` 目录运行（该目录已自带 `data\` 与 `config.json`）。
 注意：程序按 exe 所在目录找 `data\` 和 `config.json`（找不到会回退到上一级、上两级和当前工作目录），别把 exe 单独拎出去跑。
 
 release 配置已做体积优化（`opt-level="z"` + LTO + 单 codegen unit + strip + `panic="abort"`），产物约 3.0 MB。
@@ -84,6 +84,7 @@ release 配置已做体积优化（`opt-level="z"` + LTO + 单 codegen unit + st
 | ❌（右上角） | 退出程序 |
 | 底栏 | 左：‹ 页码 ›；中：目标进程图标 + 进程名；右：本页数量 - 当前分类 |
 | 键盘 `1 / 2 / 3` | 切换爱心（常用/收藏夹）/ 一级分类 / 二级分类 |
+| 键盘 `PageUp / PageDown`、`↑ / ↓` | 上一页 / 下一页（面板可见即可，搜索框有焦点时不抢键） |
 | `Esc` | 逐层关闭菜单/面板；没有可关的就退出程序 |
 
 设置面板里可调：列数行数、符号大小（14~40）、显隐热键（默认不设，录制时按 Esc 取消）；
@@ -91,7 +92,32 @@ release 配置已做体积优化（`opt-level="z"` + LTO + 单 codegen unit + st
 
 ## 技术说明
 
-- Rust + eframe/egui 0.28 + windows 0.62，无边框透明置顶窗口全手绘，无控制台窗口。
+- Rust + eframe/egui 0.38 + windows 0.62，无边框透明置顶窗口全手绘，无控制台窗口。
 - 符号渲染：DirectWrite + Direct2D 逐字符画到纹理，先量「墨迹框」再居中/缩放——① ❶ 这类圈数字不切边，楔形文字等超大字形自动缩进格子；深色模式下 Mono 字符用浅色墨水重画。
 - 发送：`SendInput` Unicode 直打；目标窗口通过前台窗口判定，图标经 `SHGetFileInfoW` 提取。
 - Emoji 数据按 Unicode 官方 emoji-test.txt（18.0）+ CLDR 中文注解重建，支持中文关键词搜索；不含肤色/发色组合变体。
+
+## 目录结构
+
+```
+WindInput_Symbol/
+├─ Releases/                   # 发布单元：整个目录拷走即可运行
+│  ├─ WindInput_Symbol.exe
+│  ├─ config.json              # 配置（按 exe 目录定位，程序运行时写）
+│  ├─ Readme.md                # 面向使用者的完整说明
+│  └─ data/                    # 方案与字体
+│     ├─ 键影.json             # 默认方案：界面结构与符号数据
+│     ├─ Unicode.json
+│     └─ NotoColorEmoji.ttf    # 备用彩色 emoji 字体（裁剪版）
+├─ dist/                       # 历史发布 zip 归档
+├─ docs/                       # README 引用的截图
+│  └─ _archive/                # 开发期归档与表格材料（不进仓库）
+├─ tools/                      # 数据生成 / 采集脚本、分析材料
+├─ src/
+│  ├─ main.rs                  # 窗口、绘制、交互、发送
+│  ├─ config.rs                # 方案与配置解析、路径回退
+│  ├─ glyph.rs                 # 符号 / emoji 渲染
+│  └─ win.rs                   # Windows API 封装
+├─ Cargo.toml / Cargo.lock
+└─ README.md
+```

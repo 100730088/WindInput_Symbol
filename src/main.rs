@@ -1,10 +1,11 @@
-//! WindInput_Symbol —— 符影符号面板（配置驱动，Rust + egui）
+﻿//! WindInput_Symbol —— 符影符号面板（配置驱动，Rust + egui）
 //!
 //! 界面层级/顺序完全来自 symbols.json：一级分类 → 二级分类 → 符号，
 //! 程序不依赖任何分类 id，也不写死分类名。
 #![windows_subsystem = "windows"] // 不弹黑色控制台窗口
 mod config;
 mod glyph;
+mod icon_data;
 mod win;
 
 use std::collections::HashMap;
@@ -13,9 +14,15 @@ use std::time::{Duration, Instant};
 
 use config::{Config, Entry, Settings};
 use egui::{
-    pos2, vec2, Align2, Color32, FontId, Id, Rect, Rounding, Sense, Stroke, TextureId,
+    pos2, vec2, Align2, Color32, FontId, Id, Rect, Sense, Stroke, TextureId,
 };
 use windows::Win32::Foundation::HWND;
+
+// 0.38 把 Rounding 改名为 CornerRadius
+struct Rounding;
+impl Rounding {
+    fn same(r: f32) -> egui::CornerRadius { egui::CornerRadius::same(r.round() as u8) }
+}
 
 // ---------- 配色：浅色（照原程序：白卡片、蓝色选中）/ 深色 ----------
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,9 +51,14 @@ fn bg() -> Color32 {
 fn card() -> Color32 {
     theme!((0xFF, 0xFF, 0xFF), (0x2A, 0x2F, 0x37))
 }
-/// egui 原生浮层（悬停提示框、帮助/配置错误窗口）的背景
+/// egui 原生浮层（悬停提示框、帮助/配置错误窗口）的背景：
+/// 浅色比卡片略沉、深色比卡片更亮，和背后的符号格拉开层次
 fn popup_bg() -> Color32 {
-    theme!((0xFF, 0xFF, 0xFF), (0x1F, 0x23, 0x29))
+    theme!((0xF7, 0xF9, 0xFC), (0x36, 0x3E, 0x49))
+}
+/// 浮层边框：比普通 border 更明确，勾出浮层轮廓
+fn popup_border() -> Color32 {
+    theme!((0xC3, 0xCE, 0xDA), (0x5A, 0x66, 0x75))
 }
 fn border() -> Color32 {
     theme!((0xE2, 0xE6, 0xEB), (0x3B, 0x42, 0x4B))
@@ -227,6 +239,7 @@ fn apply_launch_args(set: &mut Settings, cfg: &Config, args: &[String]) {
 
 fn main() -> eframe::Result<()> {
     win::spawn_hotkey_thread();
+    win::spawn_page_key_thread();
     // 先读设置，按行列数算出初始窗口尺寸，免得第一帧再跳一次
     let set = config::load_settings(&config::locate(config::CONFIG_FILE));
     let start_size = vec2(
@@ -245,7 +258,12 @@ fn main() -> eframe::Result<()> {
             .with_transparent(true)
             .with_always_on_top()
             .with_resizable(false)
-            .with_title("WindInput_Symbol"),
+            .with_title("WindInput_Symbol")
+            .with_icon(egui::IconData {
+                rgba: icon_data::icon_rgba(64),
+                width: 64,
+                height: 64,
+            }),
         ..Default::default()
     };
     eframe::run_native(
@@ -347,9 +365,15 @@ struct App {
     clamp_at: Option<Instant>,
     need_save: bool,
     last_save: Instant,
+    /// 触控板连续滚动累积量（鼠标滚轮走原始事件，不走这里）
+    wheel_acc: f32,
+    /// 触控板翻页冷却，避免一次滑动连翻多页
+    last_wheel_at: Instant,
     start_at: Instant,
     /// 上一次套用到 egui 的主题（用于在切换后刷新控件配色）
     theme_applied: Option<bool>,
+    /// 原生无边框窗口阴影是否已关掉（winit 会为此在顶边画一条 1px 线）
+    shadow_disabled: bool,
 }
 
 impl App {
@@ -452,8 +476,11 @@ impl App {
             clamp_at: None,
             need_save: false,
             last_save: Instant::now(),
+            wheel_acc: 0.0,
+            last_wheel_at: Instant::now() - Duration::from_secs(1),
             start_at: Instant::now(),
             theme_applied: None,
+            shadow_disabled: false,
         };
         app.all_total = app.cfg.cats.iter().map(|c| c.count).sum();
         app.home = app.set.home;
@@ -731,6 +758,7 @@ impl App {
                     ],
                     Stroke::new(1.2, col),
                 );
+
             }
         } else {
             p.circle_filled(c, 4.7, col);
@@ -777,10 +805,7 @@ impl App {
             let a = bmp.bgra[i * 4 + 3];
             px.push(Color32::from_rgba_premultiplied(rr, g, b, a));
         }
-        let img = egui::ColorImage {
-            size: [bmp.size as usize, bmp.size as usize],
-            pixels: px,
-        };
+        let img = egui::ColorImage::new([bmp.size as usize, bmp.size as usize], px);
         let h = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
         let id = h.id();
         // 到达上限时只淘汰最早插入的一批，避免整批清空导致翻页卡顿尖峰
@@ -865,6 +890,7 @@ impl App {
                     [pos2(cc.x - 6.5, cc.y + dy), pos2(cc.x + 6.5, cc.y + dy)],
                     Stroke::new(1.6, col),
                 );
+
             }
             {
                 // 悬停提示：第一行「菜单」，第二行显示当前方案
@@ -892,6 +918,7 @@ impl App {
                     [pos2(cc.x - 9.0, uy), pos2(cc.x + 9.0, uy)],
                     Stroke::new(2.0, blue()),
                 );
+
             }
             x += 28.0;
         }
@@ -1054,7 +1081,7 @@ impl App {
         } else {
             border()
         };
-        p.rect(grp_r, Rounding::same(11.0), bfill, Stroke::new(1.0, bstroke));
+        p.rect(grp_r, Rounding::same(11.0), bfill, Stroke::new(1.0, bstroke), egui::StrokeKind::Middle);
         p.text(
             grp_r.center(),
             Align2::CENTER_CENTER,
@@ -1074,13 +1101,14 @@ impl App {
         let sleft = sright - sw;
         if sw >= 44.0 {
             let sr = Rect::from_center_size(pos2((sleft + sright) / 2.0, cy), vec2(sw, 24.0));
-            p.rect(sr, Rounding::same(12.0), card(), Stroke::new(1.0, border()));
+            p.rect(sr, Rounding::same(12.0), card(), Stroke::new(1.0, border()), egui::StrokeKind::Middle);
             let mag = pos2(sr.left() + 11.0, cy);
             p.circle_stroke(mag, 4.0, Stroke::new(1.2, dim_c()));
             p.line_segment(
                 [pos2(mag.x + 3.0, mag.y + 3.0), pos2(mag.x + 6.5, mag.y + 6.5)],
                 Stroke::new(1.2, dim_c()),
-            );
+                );
+
             let has_clear = !self.query.is_empty();
             let eright = sr.right() - if has_clear { 20.0 } else { 8.0 };
             let edit_rect = Rect::from_min_max(
@@ -1097,12 +1125,12 @@ impl App {
             let before = self.query.clone();
             {
                 let q = &mut self.query;
-                ui.allocate_ui_at_rect(edit_rect, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
                     ui.add_sized(
                         edit_rect.size(),
                         egui::TextEdit::singleline(q)
                             .id(Id::new("search-edit"))
-                            .frame(false)
+                            .frame(egui::Frame::NONE)
                             .hint_text(egui::RichText::new(hint).size(11.5).color(dim_c()))
                             .font(FontId::proportional(12.0))
                             .margin(vec2(1.0, 0.0)),
@@ -1165,7 +1193,7 @@ impl App {
         } else {
             border()
         };
-        p.rect(r, Rounding::same(11.0), fill, Stroke::new(1.0, stroke));
+        p.rect(r, Rounding::same(11.0), fill, Stroke::new(1.0, stroke), egui::StrokeKind::Middle);
         let shown = fit_label(&p, label, &font, tw);
         let fitted = shown != label;
         p.text(
@@ -1289,11 +1317,13 @@ impl App {
                     Rounding::same(8.0),
                     menu_bg(),
                     Stroke::new(1.0, menu_border()),
+                    egui::StrokeKind::Middle,
                 );
+
 
                 let ptr = ui.input(|i| i.pointer.hover_pos()).unwrap_or(pos2(-1.0, -1.0));
                 if max_scroll > 0.0 && rect.contains(ptr) {
-                    let dy = ui.input(|i| i.raw_scroll_delta.y);
+                    let dy = ui.input(|i| i.smooth_scroll_delta.y);
                     scroll = (scroll - dy * 0.8).clamp(0.0, max_scroll);
                 }
 
@@ -1316,7 +1346,8 @@ impl App {
                                     pos2(rect.right() - 8.0, sy),
                                 ],
                                 Stroke::new(1.0, menu_border()),
-                            );
+                );
+
                         }
                     }
                     if rr.bottom() < rect.top() + 2.0 || rr.top() > rect.bottom() - 2.0 {
@@ -1456,7 +1487,9 @@ impl App {
                     Rounding::same(8.0),
                     menu_bg(),
                     Stroke::new(1.0, menu_border()),
+                    egui::StrokeKind::Middle,
                 );
+
                 if items.is_empty() {
                     p.text(
                         pos2(rect.left() + 10.0, rect.top() + pad + row_h * 0.5),
@@ -1599,7 +1632,9 @@ impl App {
                     Rounding::same(10.0),
                     menu_bg(),
                     Stroke::new(1.0, menu_border()),
+                    egui::StrokeKind::Middle,
                 );
+
 
                 p.text(
                     pos2(rect.left() + 14.0, rect.top() + 19.0),
@@ -1634,6 +1669,7 @@ impl App {
                     [pos2(l - 4.0, rect.top() + 32.0), pos2(rgt + 2.0, rect.top() + 32.0)],
                     Stroke::new(1.0, menu_border()),
                 );
+
                 let mut y = rect.top() + 40.0;
                 let rowsdata = [
                     ("每行列数", "s-cols", format!("{}", cols)),
@@ -1670,7 +1706,9 @@ impl App {
                         Rounding::same(6.0),
                         if resp.hovered() { menu_hover() } else { card() },
                         Stroke::new(1.0, menu_border()),
-                    );
+                        egui::StrokeKind::Middle,
+                );
+
                     let txt = if self.hk_armed {
                         "按下组合键…".to_string()
                     } else if self.set.hotkey.is_empty() {
@@ -1707,14 +1745,16 @@ impl App {
                                 pos2(xr.center().x + d, xr.center().y + d),
                             ],
                             Stroke::new(1.2, xc),
-                        );
+                );
+
                         p.line_segment(
                             [
                                 pos2(xr.center().x + d, xr.center().y - d),
                                 pos2(xr.center().x - d, xr.center().y + d),
                             ],
                             Stroke::new(1.2, xc),
-                        );
+                );
+
                         if xresp.clicked() {
                             self.set.hotkey.clear();
                             win::set_hotkey(None);
@@ -1732,6 +1772,7 @@ impl App {
                     [pos2(l - 4.0, y + 4.0), pos2(rgt + 2.0, y + 4.0)],
                     Stroke::new(1.0, menu_border()),
                 );
+
                 y += 10.0;
                 let bw = (rgt - l - 12.0) / 3.0;
                 let names = ["程序目录", "配置文件", "方案文件"];
@@ -1827,7 +1868,9 @@ impl App {
                     Rounding::same(10.0),
                     menu_bg(),
                     Stroke::new(1.0, menu_border()),
+                    egui::StrokeKind::Middle,
                 );
+
                 let l = rect.left() + 14.0;
                 let rgt = rect.right() - 12.0;
                 let mut y = rect.top() + 12.0;
@@ -1912,7 +1955,9 @@ impl App {
                     Rounding::same(8.0),
                     menu_bg(),
                     Stroke::new(1.0, menu_border()),
+                    egui::StrokeKind::Middle,
                 );
+
                 for (i, lb) in labels.iter().enumerate() {
                     let rr = Rect::from_min_size(
                         pos2(rect.left() + 4.0, rect.top() + row_y(i)),
@@ -1940,6 +1985,7 @@ impl App {
                     [pos2(rect.left() + 7.0, sy), pos2(rect.right() - 7.0, sy)],
                     Stroke::new(1.0, menu_border()),
                 );
+
             });
 
         self.ctx_r = out;
@@ -2037,7 +2083,7 @@ impl App {
             let sym = self.shown[idx].sym.clone();
             let fill = if resp.hovered() { hover_bg() } else { card() };
             let stroke = if resp.hovered() { blue() } else { border() };
-            p.rect(r, Rounding::same(8.0), fill, Stroke::new(1.0, stroke));
+            p.rect(r, Rounding::same(8.0), fill, Stroke::new(1.0, stroke), egui::StrokeKind::Middle);
             let g = Rect::from_center_size(r.center(), vec2(self.set.glyph_px, self.set.glyph_px));
             match self.glyph_tex(ctx, &sym) {
                 Some(tid) => {
@@ -2257,7 +2303,31 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // 关掉 winit 给无边框窗口自动加的原生阴影：它会在窗口顶边留一条 1px 线（顶边“条条”），
+        // 而且用户要求不要阴影。0.28 没有这个行为，0.38 的 egui-winit 才会默认打开。
+        if !self.shadow_disabled {
+            #[cfg(target_os = "windows")]
+            if let Some(window) = frame.winit_window() {
+                use winit::platform::windows::WindowExtWindows;
+                window.set_undecorated_shadow(false);
+                self.shadow_disabled = true;
+            }
+        }
+
+        // 0.38 起窗口隐藏时不再调用 ui()，全局热键轮询必须放 logic()
+        if win::HOTKEY_HIT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            win::toggle();
+            if win::VISIBLE.load(std::sync::atomic::Ordering::Relaxed) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(90));
+    }
+
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx_clone = root_ui.ctx().clone();
+        let ctx = &ctx_clone;
         // 定时唤醒：窗口隐藏时也要靠它轮询全局热键
         ctx.request_repaint_after(Duration::from_millis(90));
 
@@ -2343,10 +2413,7 @@ impl eframe::App for App {
                                 );
                             }
                         }
-                        let img = egui::ColorImage {
-                            size: [pw, ph],
-                            pixels,
-                        };
+                        let img = egui::ColorImage::new([pw, ph], pixels);
                         self.proc_icon = Some(ctx.load_texture(
                             format!("procid-{}", self.target),
                             img,
@@ -2359,13 +2426,6 @@ impl eframe::App for App {
             self.proc_at = Instant::now();
             if self.target != 0 {
                 self.proc_name = win::process_name(HWND(self.target as *mut _));
-            }
-        }
-
-        if win::HOTKEY_HIT.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            win::toggle();
-            if win::VISIBLE.load(std::sync::atomic::Ordering::Relaxed) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
 
@@ -2538,13 +2598,51 @@ impl eframe::App for App {
             self.mode_open = false;
         }
 
-        if self.dd_open.is_none() && ctx.input(|i| i.raw_scroll_delta.y.abs() > 8.0) {
-            let d = if ctx.input(|i| i.raw_scroll_delta.y) > 0.0 {
-                -1
-            } else {
-                1
-            };
+        // 滚轮翻页：用原始 MouseWheel 事件，避免 smooth_scroll_delta 在后续帧残留导致一次滚两页
+        let (line_steps, point_dy) = ctx.input(|i| {
+            let mut lines = 0i32;
+            let mut pts = 0.0f32;
+            for e in &i.events {
+                if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                    match unit {
+                        egui::MouseWheelUnit::Line => lines += delta.y.round() as i32,
+                        egui::MouseWheelUnit::Page => lines += (delta.y * 3.0).round() as i32,
+                        egui::MouseWheelUnit::Point => pts += delta.y,
+                    }
+                }
+            }
+            (lines, pts)
+        });
+        if self.dd_open.is_none() {
+            if line_steps != 0 {
+                for _ in 0..line_steps.abs() {
+                    self.turn_page(if line_steps > 0 { -1 } else { 1 });
+                }
+                self.wheel_acc = 0.0;
+                self.last_wheel_at = Instant::now();
+            } else if point_dy.abs() > 0.0 {
+                self.wheel_acc += point_dy;
+                let now = Instant::now();
+                if self.wheel_acc.abs() >= 8.0
+                    && now.duration_since(self.last_wheel_at) >= Duration::from_millis(120)
+                {
+                    self.turn_page(if self.wheel_acc > 0.0 { -1 } else { 1 });
+                    self.wheel_acc = 0.0;
+                    self.last_wheel_at = now;
+                }
+            }
+        }
+
+        // PageUp / ↑ 上一页，PageDown / ↓ 下一页（物理键轮询，面板可见即可，不依赖 egui 焦点）
+        let d = win::PAGE_DELTA.swap(0, Ordering::Relaxed) as i32;
+        if d != 0
+            && !self.hk_armed
+            && !self.collapsed
+            && !ctx.text_edit_focused()
+            && self.dd_open.is_none()
+        {
             self.turn_page(d);
+            ctx.request_repaint();
         }
 
         // 折叠成一条标题栏时不留下拉（没有空间展示）
@@ -2585,13 +2683,13 @@ impl eframe::App for App {
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
+            .show(root_ui, |ui| {
                 let full = ui.max_rect();
                 let panel = full.shrink(EDGE);
                 ui.painter().rect_filled(panel, Rounding::same(12.0), bg());
                 ui.painter()
-                    .rect_stroke(panel, Rounding::same(12.0), Stroke::new(1.0, border()));
+                    .rect_stroke(panel, Rounding::same(12.0), Stroke::new(1.0, border()), egui::StrokeKind::Inside);
 
                 let inner = panel.shrink(PAD);
                 let band = Rect::from_min_max(
@@ -2914,7 +3012,7 @@ fn key_to_vk(k: egui::Key) -> Option<u32> {
 
 /// 测量一段文本在当前字体下不换行时的像素宽度（按内容推导弹层尺寸用）
 fn text_w(ctx: &egui::Context, text: &str, size: f32) -> f32 {
-    ctx.fonts(|f| {
+    ctx.fonts_mut(|f| {
         f.layout(
             text.to_string(),
             FontId::proportional(size),
@@ -3101,7 +3199,7 @@ fn pop_btn(ui: &mut egui::Ui, r: Rect, id: &str, label: &str) -> bool {
     let p = ui.painter().clone();
     let resp = ui.interact(r, Id::new(id), Sense::click());
     let fill = if resp.hovered() { menu_hover() } else { card() };
-    p.rect(r, Rounding::same(6.0), fill, Stroke::new(1.0, menu_border()));
+    p.rect(r, Rounding::same(6.0), fill, Stroke::new(1.0, menu_border()), egui::StrokeKind::Middle);
     p.text(
         r.center(),
         Align2::CENTER_CENTER,
@@ -3121,8 +3219,8 @@ fn apply_visuals(ctx: &egui::Context, d: bool) {
     v.override_text_color = Some(text_c());
     v.panel_fill = Color32::TRANSPARENT;
     v.window_fill = popup_bg();
-    v.window_stroke = Stroke::new(1.0, border());
-    v.window_rounding = Rounding::same(8.0);
+    v.window_stroke = Stroke::new(1.0, popup_border());
+    v.window_corner_radius = Rounding::same(8.0);
     // 彻底关掉原生 tooltip / 菜单阴影（自定义弹层也已去掉手绘阴影）
     v.window_shadow = egui::Shadow::NONE;
     v.popup_shadow = egui::Shadow::NONE;
@@ -3133,7 +3231,7 @@ fn apply_visuals(ctx: &egui::Context, d: bool) {
     v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
     ctx.set_visuals(v);
     // 符号悬停提示即刻弹出：tooltip 延迟设为 0，鼠标一进入就显示（原生 0.5s 太慢）
-    ctx.style_mut(|s| s.interaction.tooltip_delay = 0.0);
+    ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
 }
 
 /// 中文字体（页签/胶囊/状态条都是中文）：直接读系统完整字体，
@@ -3150,7 +3248,7 @@ fn install_fonts(ctx: &egui::Context) {
         if let Ok(bytes) = std::fs::read(path) {
             fonts
                 .font_data
-                .insert("cjk".to_owned(), egui::FontData::from_owned(bytes));
+                .insert("cjk".to_owned(), egui::FontData::from_owned(bytes).into());
             fonts
                 .families
                 .get_mut(&egui::FontFamily::Proportional)

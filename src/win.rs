@@ -7,7 +7,8 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_UNICODE, VIRTUAL_KEY,
+    GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_UNICODE, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
@@ -342,6 +343,7 @@ pub fn show(h: HWND, focus: bool) {
         }
     }
     VISIBLE.store(true, Ordering::Relaxed);
+    PAGE_DELTA.store(0, Ordering::Relaxed);
 }
 
 /// 收起：最小化（任务栏图标还在，万一热键失灵也能点回来）
@@ -353,6 +355,7 @@ pub fn hide(h: HWND) {
         let _ = ShowWindow(h, SW_MINIMIZE);
     }
     VISIBLE.store(false, Ordering::Relaxed);
+    PAGE_DELTA.store(0, Ordering::Relaxed);
 }
 
 static LAST_TOGGLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -544,6 +547,44 @@ pub fn spawn_hotkey_thread() {
                 HOTKEY_HIT.store(true, Ordering::Relaxed);
             }
             was_down = down_now;
+        }
+    });
+}
+
+/// 翻页键的按下沿累加到这里；面板可见时由 UI 帧取走。
+pub static PAGE_DELTA: AtomicIsize = AtomicIsize::new(0);
+
+/// 不注册任何钩子：2ms 轮询物理键状态，按下沿或短按抬起都记一次。
+/// PageUp / ↑ 为 -1，PageDown / ↓ 为 +1；NumLock 关闭时小键盘 9/3 同义。
+pub fn spawn_page_key_thread() {
+    std::thread::spawn(|| {
+        const VKS: [i32; 6] = [0x21, 0x26, 0x22, 0x28, 0x69, 0x63];
+        const DELTAS: [isize; 6] = [-1, -1, 1, 1, -1, 1];
+        let mut was = [false; 6];
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let visible = VISIBLE.load(Ordering::Relaxed) && hwnd_valid() && is_shown(hwnd());
+            if !visible {
+                was = [false; 6];
+                PAGE_DELTA.store(0, Ordering::Relaxed);
+                continue;
+            }
+            let numlock_on = unsafe { GetKeyState(0x90) as u16 & 1 != 0 };
+            for i in 0..VKS.len() {
+                let enabled = i < 4 || !numlock_on;
+                let state = if enabled {
+                    unsafe { GetAsyncKeyState(VKS[i]) as u16 }
+                } else {
+                    0
+                };
+                let held = state & 0x8000 != 0;
+                // 低位表示上次查询后按下过；与“当前已抬起”配合可兜住极短的点按
+                let tapped = !held && state & 1 != 0;
+                if (held && !was[i]) || tapped {
+                    PAGE_DELTA.fetch_add(DELTAS[i], Ordering::Relaxed);
+                }
+                was[i] = held;
+            }
         }
     });
 }

@@ -1,3 +1,16 @@
-/target
+# 编译产物
+/target/
+
+# 运行时生成（发布单元里的那份也一并忽略，取走 Releases 用现成的）
 config.json
 *.log
+
+# 编辑器 / Python
+__pycache__/
+*.pyc
+
+# 开发期归档与过程材料，不进仓库
+/docs/_archive/
+
+# 发布包归档
+/dist/
