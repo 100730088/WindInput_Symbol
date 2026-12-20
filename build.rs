@@ -12,35 +12,20 @@ fn put_u16(v: &mut Vec<u8>, x: u16) {
 fn put_u32(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_le_bytes());
 }
-fn put_i32(v: &mut Vec<u8>, x: i32) {
-    v.extend_from_slice(&x.to_le_bytes());
-}
-
 fn make_ico(sizes: &[usize]) -> Vec<u8> {
     let mut images: Vec<Vec<u8>> = Vec::new();
     for &s in sizes {
         let rgba = icon_rgba(s);
-        let mut d = Vec::new();
-        put_u32(&mut d, 40); // BITMAPINFOHEADER
-        put_i32(&mut d, s as i32);
-        put_i32(&mut d, (s * 2) as i32); // 彩色位图 + AND 掩码
-        put_u16(&mut d, 1);
-        put_u16(&mut d, 32);
-        put_u32(&mut d, 0); // BI_RGB
-        put_u32(&mut d, 0);
-        put_i32(&mut d, 0);
-        put_i32(&mut d, 0);
-        put_u32(&mut d, 0);
-        put_u32(&mut d, 0);
-        for y in (0..s).rev() {
-            for x in 0..s {
-                let i = (y * s + x) * 4;
-                d.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]]);
-            }
-        }
-        let mask_row = ((s + 31) / 32) * 4;
-        d.resize(d.len() + mask_row * s, 0);
-        images.push(d);
+        // 全部尺寸都用 PNG 压缩帧（Vista+ 支持）
+        let mut buf = Vec::new();
+        let mut enc = png::Encoder::new(&mut buf, s as u32, s as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::High);
+        let mut w = enc.write_header().expect("png header");
+        w.write_image_data(&rgba).expect("png data");
+        drop(w); // 写完 IEND
+        images.push(buf);
     }
     let mut ico = Vec::new();
     put_u16(&mut ico, 0);

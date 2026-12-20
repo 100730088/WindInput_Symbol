@@ -2285,10 +2285,11 @@ dependencies = [
 
 [[package]]
 name = "windinput_symbol"
-version = "1.1.6"
+version = "1.1.7"
 dependencies = [
  "eframe",
  "egui",
+ "png",
  "serde",
  "serde_json",
  "windows",
