@@ -150,6 +150,19 @@ pub struct GlyphBitmap {
     pub bgra: Vec<u8>,
 }
 
+pub fn to_color_image(bmp: &GlyphBitmap) -> egui::ColorImage {
+    let n = (bmp.size * bmp.size) as usize;
+    let mut px = Vec::with_capacity(n);
+    for i in 0..n {
+        let b = bmp.bgra[i * 4];
+        let g = bmp.bgra[i * 4 + 1];
+        let r = bmp.bgra[i * 4 + 2];
+        let a = bmp.bgra[i * 4 + 3];
+        px.push(egui::Color32::from_rgba_premultiplied(r, g, b, a));
+    }
+    egui::ColorImage::new([bmp.size as usize, bmp.size as usize], px)
+}
+
 impl GlyphRenderer {
     pub fn new() -> Option<GlyphRenderer> {
         unsafe {

@@ -20,7 +20,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub static HOTKEY_HIT: AtomicBool = AtomicBool::new(false);
 pub static VISIBLE: AtomicBool = AtomicBool::new(true);
+static STARTING: AtomicBool = AtomicBool::new(true);
 static HWND_BITS: AtomicIsize = AtomicIsize::new(0);
+
+pub fn starting() -> bool {
+    STARTING.load(Ordering::Relaxed)
+}
+
+pub fn finish_startup() {
+    STARTING.store(false, Ordering::Relaxed);
+}
 
 pub fn hwnd() -> HWND {
     HWND(HWND_BITS.load(Ordering::Relaxed) as *mut _)
@@ -109,9 +118,8 @@ pub fn process_path(h: HWND) -> String {
 }
 
 /// 窗口所属进程的可执行文件名（不含 .exe），取不到就返回空串
-pub fn process_name(h: HWND) -> String {
-    let path = process_path(h);
-    let base = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+pub fn process_name_from_path(path: &str) -> String {
+    let base = path.rsplit(['\\', '/']).next().unwrap_or(path);
     let name = base.strip_suffix(".exe").unwrap_or(base);
     // 太长的名字（某些 electron 应用）截一下，别把底栏撑满
     name.chars().take(28).collect()
@@ -271,12 +279,6 @@ pub fn send_unicode(text: &str) -> bool {
     sent as usize == inputs.len()
 }
 
-pub fn word_select() {
-    unsafe {
-        let _ = SendInput(&[], 0);
-    }
-}
-
 /// 是否置顶（默认开）。show / move_to / place_bottom_right 都读这个，
 /// 取消置顶后这些操作不会又把窗口拉回最前。
 static TOPMOST: AtomicBool = AtomicBool::new(true);
@@ -371,6 +373,9 @@ pub fn toggle() {
     let h = hwnd();
     if !hwnd_valid() {
         log("toggle: hwnd invalid");
+        return;
+    }
+    if STARTING.load(Ordering::Relaxed) {
         return;
     }
     VISIBLE.store(is_shown(h), Ordering::Relaxed);
@@ -562,13 +567,14 @@ pub fn spawn_page_key_thread() {
         const DELTAS: [isize; 6] = [-1, -1, 1, 1, -1, 1];
         let mut was = [false; 6];
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(2));
             let visible = VISIBLE.load(Ordering::Relaxed) && hwnd_valid() && is_shown(hwnd());
             if !visible {
                 was = [false; 6];
                 PAGE_DELTA.store(0, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(14));
                 continue;
             }
+            std::thread::sleep(std::time::Duration::from_millis(2));
             let numlock_on = unsafe { GetKeyState(0x90) as u16 & 1 != 0 };
             for i in 0..VKS.len() {
                 let enabled = i < 4 || !numlock_on;
@@ -791,5 +797,3 @@ fn log(s: &str) {
         let _ = writeln!(f, "{}", s);
     }
 }
-
-pub fn keys_unused() {}

@@ -5,10 +5,13 @@
 #![windows_subsystem = "windows"] // 不弹黑色控制台窗口
 mod config;
 mod glyph;
+mod glyph_prefetch;
 mod icon_data;
+mod proc_info;
+mod trace;
 mod win;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -81,10 +84,6 @@ fn red() -> Color32 {
 fn hover_bg() -> Color32 {
     theme!((0xF2, 0xF7, 0xFF), (0x35, 0x3D, 0x47))
 }
-/// 下拉列表里鼠标所在行：用中性灰，别和“已选中”的浅蓝撞
-fn row_hover() -> Color32 {
-    theme!((0xEC, 0xEF, 0xF3), (0x34, 0x3B, 0x45))
-}
 /// 下拉菜单底色：比卡片深一档，才能和背后的符号网格区分开
 fn menu_bg() -> Color32 {
     theme!((0xE7, 0xEC, 0xF3), (0x36, 0x3D, 0x48))
@@ -129,8 +128,6 @@ const HEAD_GAP: f32 = 5.0;
 const FOOT_GAP: f32 = 3.0;
 const CELL: f32 = 40.0;
 const GAP: f32 = 4.0;
-const CHIP_H: f32 = 22.0;
-const CHIP_GAP: f32 = 6.0;
 /// 上下的固定开销：描边余量 2×EDGE + 内边距 2×PAD + 标题栏 + 间隙 + 页脚
 const FRAME_V: f32 = 2.0 * (EDGE + PAD) + HEADER_H + HEAD_GAP + FOOTER_H + FOOT_GAP;
 /// 左右的固定开销同 EDGE/PAD，另留 6 的余量
@@ -147,6 +144,17 @@ fn win_w(cols: usize) -> f32 {
 /// 行数 → 窗口高度（6 行时约 365）
 fn win_h(rows: usize) -> f32 {
     FRAME_V + rows as f32 * CELL + (rows as f32 - 1.0) * GAP
+}
+
+fn panel_size(cols: usize, rows: usize, collapsed: bool) -> egui::Vec2 {
+    vec2(
+        win_w(cols.clamp(4, 20)),
+        if collapsed {
+            H_COLLAPSED
+        } else {
+            win_h(rows.clamp(1, 16))
+        },
+    )
 }
 
 /// 一级分类名 → 下标（精确优先，包含兜底）
@@ -237,19 +245,74 @@ fn apply_launch_args(set: &mut Settings, cfg: &Config, args: &[String]) {
     }
 }
 
+struct StartupPreload {
+    font_bytes: Option<Vec<u8>>,
+    scheme: String,
+    schemes: Vec<String>,
+    cfg_path: PathBuf,
+    cfg: Result<Config, String>,
+    all: Vec<Entry>,
+}
+
+fn load_cjk_font() -> Option<Vec<u8>> {
+    for path in [
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/msyhl.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+        "C:/Windows/Fonts/simsun.ttc",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn load_startup_preload(set_scheme: &str) -> StartupPreload {
+    let started = Instant::now();
+    let font_bytes = load_cjk_font();
+    let font_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let schemes = config::list_schemes();
+    let mut scheme = set_scheme.trim().to_string();
+    if scheme.is_empty() {
+        scheme = config::DEFAULT_SCHEME.to_string();
+    }
+    if !schemes.is_empty() && !schemes.iter().any(|s| s == &scheme) {
+        scheme = schemes[0].clone();
+    }
+    let (cfg_path, cfg) = config::load_scheme(&scheme);
+    let all = match &cfg {
+        Ok(c) => c.all_entries(),
+        Err(_) => Vec::new(),
+    };
+    trace::mark(&format!(
+        "startup preload done font={:.1}ms total={:.1}ms",
+        font_ms,
+        started.elapsed().as_secs_f64() * 1000.0
+    ));
+    StartupPreload {
+        font_bytes,
+        scheme,
+        schemes,
+        cfg_path,
+        cfg,
+        all,
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    trace::init();
     win::spawn_hotkey_thread();
     win::spawn_page_key_thread();
     // 先读设置，按行列数算出初始窗口尺寸，免得第一帧再跳一次
-    let set = config::load_settings(&config::locate(config::CONFIG_FILE));
-    let start_size = vec2(
-        win_w(set.cols.clamp(4, 20)),
-        if set.collapsed {
-            H_COLLAPSED
-        } else {
-            win_h(set.rows.clamp(1, 16))
-        },
-    );
+    let set_path = config::locate(config::CONFIG_FILE);
+    let set = config::load_settings(&set_path);
+    let start_size = panel_size(set.cols, set.rows, set.collapsed);
+    // 字体读盘、方案解析、字形 worker 初始化都藏进 run_native 的窗口创建阶段
+    let preload_scheme = set.scheme.clone();
+    let fallback_scheme = set.scheme.clone();
+    let preload = std::thread::spawn(move || load_startup_preload(&preload_scheme));
+    let prefetch = glyph_prefetch::GlyphPrefetch::spawn();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(start_size)
@@ -258,6 +321,7 @@ fn main() -> eframe::Result<()> {
             .with_transparent(true)
             .with_always_on_top()
             .with_resizable(false)
+            .with_visible(false)
             .with_title("WindInput_Symbol")
             .with_icon(egui::IconData {
                 rgba: icon_data::icon_rgba(64),
@@ -269,8 +333,77 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "WindInput_Symbol",
         opts,
-        Box::new(|cc| Ok(Box::new(App::new(cc)) as Box<dyn eframe::App>)),
+        Box::new(move |cc| {
+            let preload = preload
+                .join()
+                .unwrap_or_else(|_| load_startup_preload(&fallback_scheme));
+            Ok(Box::new(App::new(cc, set, set_path, preload, prefetch)) as Box<dyn eframe::App>)
+        }),
     )
+}
+
+#[derive(Default)]
+struct Boot {
+    requested: bool,
+    /// 首屏必须就绪的字形缓存键
+    required: HashSet<String>,
+    waited: bool,
+}
+
+fn glyph_size_px(glyph_px: f32, ppp: f32) -> u32 {
+    ((glyph_px * ppp.max(1.0) * 1.7).ceil() as u32).clamp(24, 128)
+}
+
+fn glyph_key(sym: &str, size_px: u32) -> String {
+    format!("{}@{}@{}", sym, size_px, if dark() { 1 } else { 0 })
+}
+
+fn put_glyph_tex(
+    ctx: &egui::Context,
+    tex: &mut HashMap<String, egui::TextureHandle>,
+    order: &mut Vec<String>,
+    key: String,
+    img: egui::ColorImage,
+) -> TextureId {
+    const TEX_LIMIT: usize = 1500;
+    const TEX_EVICT: usize = 128;
+    let h = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
+    let id = h.id();
+    // 到达上限时只淘汰最早插入的一批，避免整批清空导致翻页卡顿尖峰
+    if tex.len() >= TEX_LIMIT {
+        let n = TEX_EVICT.min(order.len());
+        for old in order.drain(..n) {
+            tex.remove(&old);
+        }
+    }
+    tex.insert(key.clone(), h);
+    order.push(key);
+    id
+}
+
+/// 底栏右侧的瞬时提示：符号走彩色字形纹理排在最前，后面文字用 UI 字体
+struct Toast {
+    sym: Option<String>,
+    text: String,
+    at: Instant,
+}
+
+impl Toast {
+    fn text(text: impl Into<String>) -> Self {
+        Toast {
+            sym: None,
+            text: text.into(),
+            at: Instant::now(),
+        }
+    }
+
+    fn with_sym(sym: &str, text: impl Into<String>) -> Self {
+        Toast {
+            sym: Some(sym.to_string()),
+            text: text.into(),
+            at: Instant::now(),
+        }
+    }
 }
 
 struct App {
@@ -335,12 +468,16 @@ struct App {
 
     shown: Vec<Entry>,
     /// 符号 → 所属分类路径（一级>二级），同一符号可挂多个分类
-    cat_paths: HashMap<String, Vec<String>>,
+    cat_paths: Option<HashMap<String, Vec<String>>>,
     title: String,
     dirty: bool,
     all: Vec<Entry>,
 
     glyphs: Option<glyph::GlyphRenderer>,
+    prefetch: Option<glyph_prefetch::GlyphPrefetch>,
+    proc: proc_info::ProcService,
+    proc_seq: u64,
+    boot: Boot,
     tex: HashMap<String, egui::TextureHandle>,
     /// 纹理的插入顺序，容量到达上限时淘汰最早的一批（而不是整批清空）
     tex_order: Vec<String>,
@@ -356,11 +493,13 @@ struct App {
     /// proc_name 对应哪个目标窗口 / 何时取的
     proc_for: isize,
     proc_at: Instant,
-    toast: Option<(String, Instant)>,
+    toast: Option<Toast>,
     per_page: usize,
     drag_from: Option<((i32, i32), (i32, i32))>,
     /// 当前窗口尺寸（逻辑像素）
     win_size: (f32, f32),
+    /// 首帧是否已核对过窗口实际物理尺寸
+    size_synced: bool,
     /// 改完尺寸后把窗口拉回屏幕内的时刻
     clamp_at: Option<Instant>,
     need_save: bool,
@@ -369,7 +508,6 @@ struct App {
     wheel_acc: f32,
     /// 触控板翻页冷却，避免一次滑动连翻多页
     last_wheel_at: Instant,
-    start_at: Instant,
     /// 上一次套用到 egui 的主题（用于在切换后刷新控件配色）
     theme_applied: Option<bool>,
     /// 原生无边框窗口阴影是否已关掉（winit 会为此在顶边画一条 1px 线）
@@ -377,24 +515,32 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        install_fonts(&cc.egui_ctx);
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        mut set: Settings,
+        set_path: PathBuf,
+        preload: StartupPreload,
+        prefetch: glyph_prefetch::GlyphPrefetch,
+    ) -> Self {
+        trace::mark("app new start");
+        // 后台线程尽早启动：字形 worker 已在 main 里预热，这里绑定重绘上下文并准备进程信息
+        prefetch.attach_ctx(cc.egui_ctx.clone());
+        let proc = proc_info::ProcService::spawn(cc.egui_ctx.clone());
+        let StartupPreload {
+            font_bytes,
+            scheme,
+            schemes,
+            cfg_path,
+            cfg: cfg_res,
+            all,
+        } = preload;
+        install_fonts(&cc.egui_ctx, font_bytes);
+        trace::mark("fonts installed");
         unsafe {
             use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        let set_path = config::locate(config::CONFIG_FILE);
-        let mut set = config::load_settings(&set_path);
-        // 方案：先看配置里记的名字；data 里没有这份就退到第一个可用方案
-        let schemes = config::list_schemes();
-        let mut scheme = set.scheme.trim().to_string();
-        if scheme.is_empty() {
-            scheme = config::DEFAULT_SCHEME.to_string();
-        }
-        if !schemes.is_empty() && !schemes.iter().any(|s| s == &scheme) {
-            scheme = schemes[0].clone();
-        }
-        let (cfg_path, cfg_res) = config::load_scheme(&scheme);
+        trace::mark("com init");
         let mut cfg_err = None;
         let cfg = match cfg_res {
             Ok(c) => c,
@@ -403,6 +549,7 @@ impl App {
                 Config::default()
             }
         };
+        trace::mark("scheme loaded");
         set.scheme = scheme.clone();
         // 启动参数覆盖初始分类：exe [一级分类名] [二级分类名]
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -415,8 +562,8 @@ impl App {
         win::set_hotkey(win::parse_hotkey(&set.hotkey));
         // 置顶开关：先把值存进静态量，拿到 hwnd 后再真正套用
         win::set_topmost(set.topmost);
-        let all = cfg.all_entries();
-        let cat_paths = build_cat_paths(&cfg);
+        trace::mark(&format!("all entries ready n={}", all.len()));
+        let init_size = panel_size(set.cols, set.rows, set.collapsed);
         let mut app = App {
             cfg,
             set,
@@ -457,8 +604,12 @@ impl App {
             title: String::new(),
             dirty: true,
             all,
-            cat_paths,
-            glyphs: glyph::GlyphRenderer::new(),
+            cat_paths: None,
+            glyphs: None,
+            prefetch: Some(prefetch),
+            proc,
+            proc_seq: 0,
+            boot: Boot::default(),
             tex: HashMap::new(),
             tex_order: Vec::new(),
             all_total: 0,
@@ -472,13 +623,13 @@ impl App {
             toast: None,
             per_page: 78,
             drag_from: None,
-            win_size: (0.0, 0.0),
+            win_size: (init_size.x, init_size.y),
+            size_synced: false,
             clamp_at: None,
             need_save: false,
             last_save: Instant::now(),
             wheel_acc: 0.0,
             last_wheel_at: Instant::now() - Duration::from_secs(1),
-            start_at: Instant::now(),
             theme_applied: None,
             shadow_disabled: false,
         };
@@ -490,7 +641,164 @@ impl App {
         }
         app.cat = app.set.cat.min(app.cfg.cats.len());
         app.collapsed = app.set.collapsed;
+        app.rebuild();
+        trace::mark("app new done");
+        cc.egui_ctx.request_repaint();
         app
+    }
+
+    fn ensure_window(&mut self, ctx: &egui::Context) {
+        if !win::hwnd_valid() {
+            if let Some(h) = win::find_self("WindInput_Symbol") {
+                self.hwnd = h;
+                // 此刻 hwnd 才有效：把配置里的置顶值真正套用一次
+                win::set_topmost(self.set.topmost);
+                trace::mark("hwnd found");
+            }
+        }
+        if win::hwnd_valid() && !self.positioned {
+            self.positioned = true;
+            let ppp = ctx.pixels_per_point();
+            let want = panel_size(self.set.cols, self.set.rows, self.collapsed);
+            let ww = (want.x * ppp) as i32;
+            let hh = (want.y * ppp) as i32;
+            match self.set.pos {
+                Some([x, y]) => {
+                    let ok = match win::work_area() {
+                        Some(w) => {
+                            x > w.left - 40
+                                && y > w.top - 20
+                                && x < w.right - 120
+                                && y < w.bottom - 60
+                        }
+                        None => true,
+                    };
+                    if ok {
+                        win::move_to(self.hwnd, x, y);
+                    } else {
+                        win::place_bottom_right(self.hwnd, ww, hh, (20.0 * ppp) as i32);
+                    }
+                }
+                None => win::place_bottom_right(self.hwnd, ww, hh, (20.0 * ppp) as i32),
+            }
+            win::clamp_work_area(self.hwnd);
+            trace::mark("window positioned");
+        }
+    }
+
+    fn update_target(&mut self) {
+        // 记录外部目标窗口（自己在最前时不更新）
+        let fg = win::foreground();
+        if !fg.0.is_null() && fg.0 as isize != self.hwnd.0 as isize {
+            self.target = fg.0 as isize;
+        }
+        // 目标进程名：换了目标就取名字+图标，否则每秒只刷新名字
+        if self.target != self.proc_for {
+            self.proc_for = self.target;
+            self.proc_at = Instant::now();
+            self.proc_name.clear();
+            self.proc_icon = None;
+            if self.target != 0 {
+                self.proc_seq = self.proc.request(self.target, true);
+            } else {
+                self.proc_seq = 0;
+            }
+        } else if self.proc_at.elapsed() > Duration::from_secs(1) {
+            self.proc_at = Instant::now();
+            if self.target != 0 {
+                self.proc_seq = self.proc.request(self.target, false);
+            }
+        }
+    }
+
+    fn drain_proc(&mut self, ctx: &egui::Context) {
+        loop {
+            let Some(res) = self.proc.try_recv() else {
+                break;
+            };
+            if res.seq != self.proc_seq || res.target != self.proc_for {
+                continue;
+            }
+            self.proc_name = res.name;
+            if res.want_icon {
+                self.proc_icon = res.icon.map(|img| {
+                    ctx.load_texture(
+                        format!("procid-{}", res.target),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+            }
+        }
+    }
+
+    fn drain_prefetch(&mut self, ctx: &egui::Context) {
+        let mut outcomes = Vec::new();
+        if let Some(pf) = &self.prefetch {
+            while let Some(o) = pf.try_recv() {
+                outcomes.push(o);
+            }
+        }
+        let (mut ready, mut failed) = (0usize, 0usize);
+        for o in outcomes {
+            match o {
+                glyph_prefetch::GlyphOutcome::Ready { key, image } => {
+                    if self.boot.required.remove(&key) {
+                        ready += 1;
+                        put_glyph_tex(ctx, &mut self.tex, &mut self.tex_order, key, image);
+                    } else if !self.tex.contains_key(&key) {
+                        put_glyph_tex(ctx, &mut self.tex, &mut self.tex_order, key, image);
+                    }
+                }
+                glyph_prefetch::GlyphOutcome::Failed { key } => {
+                    if self.boot.required.remove(&key) {
+                        failed += 1;
+                    }
+                }
+            }
+        }
+        if ready > 0 || failed > 0 {
+            trace::mark(&format!(
+                "glyph outcomes ready={} failed={} left={}",
+                ready,
+                failed,
+                self.boot.required.len()
+            ));
+        }
+    }
+
+    fn request_boot_glyphs(&mut self, ctx: &egui::Context) {
+        let ppp = ctx.pixels_per_point();
+        let size_px = glyph_size_px(self.set.glyph_px, ppp);
+        let mut syms = vec!["❤️".to_string(), "❌".to_string()];
+        if !self.collapsed {
+            let per = (self.set.cols.clamp(4, 20) * self.set.rows.clamp(1, 16)).max(1);
+            for e in self.shown.iter().take(per) {
+                syms.push(e.sym.clone());
+            }
+        }
+        let ink = ink();
+        let mut reqs = Vec::new();
+        for sym in syms {
+            let key = glyph_key(&sym, size_px);
+            if self.boot.required.insert(key.clone()) {
+                reqs.push(glyph_prefetch::GlyphRequest {
+                    key,
+                    text: sym,
+                    size_px,
+                    ink,
+                });
+            }
+        }
+        trace::mark(&format!(
+            "boot queue glyphs={} size_px={} ppp={:.3}",
+            reqs.len(),
+            size_px,
+            ppp
+        ));
+        if let Some(pf) = &self.prefetch {
+            pf.submit_many(reqs);
+        }
     }
 
     // ---------------- 数据 ----------------
@@ -590,7 +898,7 @@ impl App {
         let cfg = match res {
             Ok(c) => c,
             Err(e) => {
-                self.toast = Some((format!("方案「{}」{}", name, e), Instant::now()));
+                self.toast = Some(Toast::text(format!("方案「{}」{}", name, e)));
                 self.need_save = true;
                 return;
             }
@@ -601,7 +909,7 @@ impl App {
         self.scheme = name.to_string();
         self.set.scheme = name.to_string();
         self.all = self.cfg.all_entries();
-        self.cat_paths = build_cat_paths(&self.cfg);
+        self.cat_paths = None;
         self.all_total = self.cfg.cats.iter().map(|c| c.count).sum();
         // 旧方案里的分类下标可能越界，统一夹回有效范围
         self.cat = self.cat.min(self.cfg.cats.len());
@@ -619,7 +927,7 @@ impl App {
         self.clear_tex();
         self.dirty = true;
         self.need_save = true;
-        self.toast = Some((format!("方案：{}", name), Instant::now()));
+        self.toast = Some(Toast::text(format!("方案：{}", name)));
     }
 
     // ---------------- 分类选择 ----------------
@@ -743,29 +1051,6 @@ impl App {
         p.line_segment([b, d], Stroke::new(1.4, col));
     }
 
-    /// 主题切换按钮的图标。浅色模式画月亮（点击进入深色），深色模式画太阳。
-    /// 月亮是用底色“挖”出来的，hole 传按钮当前的实际底色。
-    fn theme_icon(&self, p: &egui::Painter, c: egui::Pos2, col: Color32, hole: Color32) {
-        if dark() {
-            p.circle_stroke(c, 3.3, Stroke::new(1.3, col));
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::TAU / 8.0;
-                let (s, co) = (a.sin(), a.cos());
-                p.line_segment(
-                    [
-                        pos2(c.x + co * 5.5, c.y + s * 5.5),
-                        pos2(c.x + co * 7.2, c.y + s * 7.2),
-                    ],
-                    Stroke::new(1.2, col),
-                );
-
-            }
-        } else {
-            p.circle_filled(c, 4.7, col);
-            p.circle_filled(pos2(c.x + 2.6, c.y - 1.7), 4.1, hole);
-        }
-    }
-
     fn tri(&self, p: &egui::Painter, c: egui::Pos2, size: f32, up: bool, col: Color32) {
         // up=true 时尖头朝上：底边在下、顶点在上
         let s = if up { 1.0 } else { -1.0 };
@@ -785,46 +1070,40 @@ impl App {
 
     /// 贴图：按需渲染并缓存彩色字形
     fn glyph_tex(&mut self, ctx: &egui::Context, sym: &str) -> Option<TextureId> {
-        const TEX_LIMIT: usize = 1500;
-        const TEX_EVICT: usize = 128;
         let ppp = ctx.pixels_per_point().max(1.0);
-        let size_px = ((self.set.glyph_px * ppp * 1.7).ceil() as u32).clamp(24, 128);
+        let size_px = glyph_size_px(self.set.glyph_px, ppp);
+        self.glyph_tex_px(ctx, sym, size_px)
+    }
+
+    /// 贴图：按指定位图边长渲染并缓存（底栏小字号与格子共用同一套渲染/缓存）
+    fn glyph_tex_px(&mut self, ctx: &egui::Context, sym: &str, size_px: u32) -> Option<TextureId> {
         // 主题也算进缓存键：深浅两套墨水色各自一份纹理，切换时不会串色
-        let key = format!("{}@{}@{}", sym, size_px, if dark() { 1 } else { 0 });
+        let key = glyph_key(sym, size_px);
         if let Some(t) = self.tex.get(&key) {
             return Some(t.id());
         }
+        if self.glyphs.is_none() {
+            trace::mark("ui glyph renderer lazy init");
+            self.glyphs = glyph::GlyphRenderer::new();
+        }
+        trace::mark(&format!("glyph sync render {:?} px={}", sym, size_px));
         let r = self.glyphs.as_mut()?;
         let bmp = r.render(sym, size_px, ink())?;
-        let n = (bmp.size * bmp.size) as usize;
-        let mut px = Vec::with_capacity(n);
-        for i in 0..n {
-            let b = bmp.bgra[i * 4];
-            let g = bmp.bgra[i * 4 + 1];
-            let rr = bmp.bgra[i * 4 + 2];
-            let a = bmp.bgra[i * 4 + 3];
-            px.push(Color32::from_rgba_premultiplied(rr, g, b, a));
-        }
-        let img = egui::ColorImage::new([bmp.size as usize, bmp.size as usize], px);
-        let h = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
-        let id = h.id();
-        // 到达上限时只淘汰最早插入的一批，避免整批清空导致翻页卡顿尖峰
-        if self.tex.len() >= TEX_LIMIT {
-            let n = TEX_EVICT.min(self.tex_order.len());
-            for old in self.tex_order.drain(..n) {
-                self.tex.remove(&old);
-            }
-        }
-        self.tex.insert(key.clone(), h);
-        self.tex_order.push(key);
-        Some(id)
+        let img = glyph::to_color_image(&bmp);
+        Some(put_glyph_tex(
+            ctx,
+            &mut self.tex,
+            &mut self.tex_order,
+            key,
+            img,
+        ))
     }
 
     // ---------------- 界面 ----------------
 
     /// 无边框窗口拖动：按光标位移直接移动原生窗口
     fn drag_area(&mut self, ui: &mut egui::Ui, rect: Rect, id: &str) {
-        let r = ui.interact(rect, Id::new(id), Sense::click_and_drag());
+        let r = ui.interact(rect, Id::unique(id), Sense::click_and_drag());
         if r.drag_started() {
             if let Some(wr) = win::get_rect(self.hwnd) {
                 self.drag_from = Some((win::cursor_pos(), (wr.left, wr.top)));
@@ -868,7 +1147,7 @@ impl App {
         // 菜单按钮（原「主页」文字按钮）：汉堡图标，点开同一份主页下拉，移到爱心左边
         {
             let r = Rect::from_center_size(pos2(x + 12.0, cy), vec2(24.0, 22.0));
-            let resp = ui.interact(r, Id::new("hdr-menu"), Sense::click());
+            let resp = ui.interact(r, Id::unique("hdr-menu"), Sense::click());
             let open = self.dd_open == Some(2);
             if open || resp.hovered() {
                 p.rect_filled(
@@ -926,7 +1205,7 @@ impl App {
         // 收藏夹开关：直接用 Emoji 里的红心 ❤️（未收藏时淡化）
         {
             let r = Rect::from_center_size(pos2(x + 11.0, cy), vec2(24.0, 22.0));
-            let resp = ui.interact(r, Id::new("hdr-fav"), Sense::click());
+            let resp = ui.interact(r, Id::unique("hdr-fav"), Sense::click());
             if resp.hovered() {
                 p.rect_filled(r, Rounding::same(5.0), hover_bg());
             }
@@ -975,12 +1254,11 @@ impl App {
         let mid_total = (rect.width() - 60.0 - 123.0).max(0.0);
         let mut cat_mw = cat_txt.min(78.0);
         let mut sub_mw = sub_txt.min(108.0);
-        let mut search_w = 150.0;
-        let ideal = (cat_mw + 26.0) + 6.0 + (sub_mw + 26.0) + 10.0 + search_w;
+        // 搜索框实际宽度在下面按剩余空间独立计算，这里先按 150 → 48 预留可收缩量
+        let ideal = (cat_mw + 26.0) + 6.0 + (sub_mw + 26.0) + 10.0 + 150.0;
         let mut d = (ideal - mid_total).max(0.0);
         if d > 0.0 {
-            let k = d.min((search_w - 48.0).max(0.0));
-            search_w -= k;
+            let k = d.min(102.0);
             d -= k;
             let k = d.min((cat_mw - 40.0).max(0.0));
             cat_mw -= k;
@@ -1015,7 +1293,7 @@ impl App {
 
         // 右侧：关闭 / 折叠 / 列数 / 搜索
         let close_r = Rect::from_center_size(pos2(rect.right() - 11.0, cy), vec2(22.0, 22.0));
-        let cresp = ui.interact(close_r, Id::new("hdr-close"), Sense::click());
+        let cresp = ui.interact(close_r, Id::unique("hdr-close"), Sense::click());
         if cresp.hovered() {
             p.rect_filled(close_r, Rounding::same(5.0), hover_bg());
         }
@@ -1043,7 +1321,7 @@ impl App {
         }
 
         let col_r = Rect::from_center_size(pos2(close_r.left() - 12.0, cy), vec2(18.0, 22.0));
-        let colresp = ui.interact(col_r, Id::new("hdr-collapse"), Sense::click());
+        let colresp = ui.interact(col_r, Id::unique("hdr-collapse"), Sense::click());
         let ccol = if colresp.hovered() { text_c() } else { dim_c() };
         if colresp.hovered() {
             p.rect_filled(col_r, Rounding::same(5.0), hover_bg());
@@ -1068,7 +1346,7 @@ impl App {
             vec2(grp_w, 22.0),
         );
         self.grid_btn_r = grp_r;
-        let bresp = ui.interact(grp_r, Id::new("hdr-grid"), Sense::click());
+        let bresp = ui.interact(grp_r, Id::unique("hdr-grid"), Sense::click());
         let bfill = if self.grid_open {
             blue_bg()
         } else if bresp.hovered() {
@@ -1129,7 +1407,7 @@ impl App {
                     ui.add_sized(
                         edit_rect.size(),
                         egui::TextEdit::singleline(q)
-                            .id(Id::new("search-edit"))
+                            .id(Id::unique("search-edit"))
                             .frame(egui::Frame::NONE)
                             .hint_text(egui::RichText::new(hint).size(11.5).color(dim_c()))
                             .font(FontId::proportional(12.0))
@@ -1139,7 +1417,7 @@ impl App {
             }
             if !self.query.is_empty() {
                 let cr = Rect::from_center_size(pos2(sr.right() - 11.0, cy), vec2(14.0, 14.0));
-                let cresp = ui.interact(cr, Id::new("search-clear"), Sense::click());
+                let cresp = ui.interact(cr, Id::unique("search-clear"), Sense::click());
                 let cc = if cresp.hovered() { text_c() } else { dim_c() };
                 p.circle_filled(cr.center(), 7.0, if cresp.hovered() { hover_bg() } else { Color32::TRANSPARENT });
                 let d = 3.2;
@@ -1179,7 +1457,7 @@ impl App {
         let tw = full.min(maxw);
         let w = tw + 26.0;
         let r = Rect::from_center_size(pos2(x + w / 2.0, cy), vec2(w, 22.0));
-        let resp = ui.interact(r, Id::new(id), Sense::click());
+        let resp = ui.interact(r, Id::unique(id), Sense::click());
         let clicked = resp.clicked();
         let fill = if open {
             blue_bg()
@@ -1305,7 +1583,7 @@ impl App {
         let mut hovered_sub: Option<usize> = None;
         let mut rect_out = Rect::from_min_size(pos, vec2(w, h));
 
-        egui::Area::new(Id::new("dd-menu"))
+        egui::Area::new(Id::unique("dd-menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -1353,7 +1631,7 @@ impl App {
                     if rr.bottom() < rect.top() + 2.0 || rr.top() > rect.bottom() - 2.0 {
                         continue;
                     }
-                    let resp = ui.interact(rr, Id::new(("dd-row", i)), Sense::click());
+                    let resp = ui.interact(rr, Id::unique(("dd-row", i)), Sense::click());
                     let on = i == active;
                     if on {
                         clip.rect_filled(rr, Rounding::same(6.0), menu_active_bg());
@@ -1475,7 +1753,7 @@ impl App {
         let mut picked: Option<usize> = None;
         let mut out = Rect::from_min_size(pos, vec2(w, h));
 
-        egui::Area::new(Id::new(area))
+        egui::Area::new(Id::unique(area))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -1505,7 +1783,7 @@ impl App {
                         pos2(rect.left() + 4.0, rect.top() + pad + i as f32 * row_h),
                         vec2(w - 8.0, row_h),
                     );
-                    let resp = ui.interact(rr, Id::new((area, i)), Sense::click());
+                    let resp = ui.interact(rr, Id::unique((area, i)), Sense::click());
                     let on = resp.hovered();
                     if on {
                         p.rect_filled(rr, Rounding::same(6.0), menu_hover());
@@ -1620,7 +1898,7 @@ impl App {
         let (cols, rows, px) = (self.set.cols, self.set.rows, self.set.glyph_px);
         let mut out = Rect::ZERO;
 
-        egui::Area::new(Id::new("settings-pop"))
+        egui::Area::new(Id::unique("settings-pop"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -1647,7 +1925,7 @@ impl App {
                     pos2(rect.right() - 18.0, rect.top() + 19.0),
                     vec2(20.0, 20.0),
                 );
-                let cresp = ui.interact(cr, Id::new("set-close"), Sense::click());
+                let cresp = ui.interact(cr, Id::unique("set-close"), Sense::click());
                 if cresp.hovered() {
                     p.rect_filled(cr, Rounding::same(5.0), menu_hover());
                 }
@@ -1700,7 +1978,7 @@ impl App {
                         text_c(),
                     );
                     let vr = Rect::from_min_max(pos2(l + 72.0, y + 1.0), pos2(rgt, y + 23.0));
-                    let resp = ui.interact(vr, Id::new("s-hk"), Sense::click());
+                    let resp = ui.interact(vr, Id::unique("s-hk"), Sense::click());
                     p.rect(
                         vr,
                         Rounding::same(6.0),
@@ -1736,7 +2014,7 @@ impl App {
                             pos2(vr.right() - 11.0, vr.center().y),
                             vec2(16.0, 16.0),
                         );
-                        let xresp = ui.interact(xr, Id::new("s-hk-clear"), Sense::click());
+                        let xresp = ui.interact(xr, Id::unique("s-hk-clear"), Sense::click());
                         let xc = if xresp.hovered() { red() } else { dim_c() };
                         let d = 3.0;
                         p.line_segment(
@@ -1856,7 +2134,7 @@ impl App {
         let mut d_rows = 0;
         let mut out = Rect::ZERO;
 
-        egui::Area::new(Id::new("grid-pop"))
+        egui::Area::new(Id::unique("grid-pop"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -1943,7 +2221,7 @@ impl App {
         let mut act: Option<u8> = None;
         let mut out = Rect::ZERO;
 
-        egui::Area::new(Id::new("sym-ctx"))
+        egui::Area::new(Id::unique("sym-ctx"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -1963,7 +2241,7 @@ impl App {
                         pos2(rect.left() + 4.0, rect.top() + row_y(i)),
                         vec2(w - 8.0, row_h),
                     );
-                    let resp = ui.interact(rr, Id::new(("ctx-row", i)), Sense::click());
+                    let resp = ui.interact(rr, Id::unique(("ctx-row", i)), Sense::click());
                     if resp.hovered() {
                         p.rect_filled(rr, Rounding::same(6.0), menu_hover());
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1993,13 +2271,13 @@ impl App {
         match act {
             Some(0) => {
                 win::set_clipboard(&sym);
-                self.toast = Some((format!("已复制 {}", sym), Instant::now()));
+                self.toast = Some(Toast::with_sym(&sym, "已复制"));
                 self.ctx_menu = None;
             }
             Some(1) => {
                 // 复制符号名：与悬停框第二行一致的中文说明
                 win::set_clipboard(&name);
-                self.toast = Some((format!("已复制符号名 {}", name), Instant::now()));
+                self.toast = Some(Toast::text(format!("已复制符号名 {}", name)));
                 self.ctx_menu = None;
             }
             Some(2) => {
@@ -2008,13 +2286,9 @@ impl App {
                     // 在收藏夹里取消收藏，立刻从列表里消失
                     self.dirty = true;
                 }
-                self.toast = Some((
-                    if now {
-                        format!("已收藏 {}", sym)
-                    } else {
-                        format!("已取消收藏 {}", sym)
-                    },
-                    Instant::now(),
+                self.toast = Some(Toast::with_sym(
+                    &sym,
+                    if now { "已收藏" } else { "已取消收藏" },
                 ));
                 self.ctx_menu = None;
                 self.need_save = true;
@@ -2077,7 +2351,7 @@ impl App {
             }
             let resp = ui.interact(
                 r,
-                Id::new(("sym", self.cat, self.cur_sub(), self.page, self.set.cols, idx)),
+                Id::unique(("sym", self.cat, self.cur_sub(), self.page, self.set.cols, idx)),
                 Sense::click(),
             );
             let sym = self.shown[idx].sym.clone();
@@ -2112,7 +2386,15 @@ impl App {
                 let nm = tip_names(&self.shown[idx].names);
                 let cp = self.shown[idx].cp.clone();
                 let fav_mark = self.set.is_fav(&sym);
-                let paths = self.cat_paths.get(&sym).cloned().unwrap_or_default();
+                if self.cat_paths.is_none() {
+                    self.cat_paths = Some(build_cat_paths(&self.cfg));
+                }
+                let paths = self
+                    .cat_paths
+                    .as_ref()
+                    .and_then(|m| m.get(&sym))
+                    .cloned()
+                    .unwrap_or_default();
                 if !cp.is_empty() || !nm.is_empty() || !paths.is_empty() {
                     resp.clone().on_hover_ui(move |ui| {
                         tip_contents(ui, &cp, &nm, fav_mark, &paths);
@@ -2145,7 +2427,7 @@ impl App {
         }
     }
 
-    fn footer(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, rect: Rect) {
+    fn footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: Rect) {
         let p = ui.painter().clone();
         let cy = rect.center().y;
         let font = FontId::proportional(11.0);
@@ -2171,7 +2453,7 @@ impl App {
                 x += tw + 3.0;
             }
             let r = Rect::from_center_size(pos2(x + 8.0, cy), vec2(16.0, 16.0));
-            let resp = ui.interact(r, Id::new(("ft-nav", left)), Sense::click());
+            let resp = ui.interact(r, Id::unique(("ft-nav", left)), Sense::click());
             if resp.hovered() {
                 p.rect_filled(r, Rounding::same(4.0), hover_bg());
             }
@@ -2231,17 +2513,71 @@ impl App {
             if no_target { idle_c() } else { dim_c() },
         );
 
-        let right_txt = match &self.toast {
-            Some((t, at)) if at.elapsed() < Duration::from_millis(1100) => t.clone(),
-            _ => format!("{} - {}", self.shown.len(), self.title),
+        let live = match &self.toast {
+            Some(t) if t.at.elapsed() < Duration::from_millis(1100) => {
+                Some((t.sym.clone(), t.text.clone()))
+            }
+            _ => None,
         };
-        p.text(
-            pos2(rect.right(), cy),
-            Align2::RIGHT_CENTER,
-            right_txt,
-            font,
-            dim_c(),
-        );
+        match live {
+            Some((Some(sym), text)) => {
+                // 符号走彩色字形纹理（UI 字体没有 emoji 字形），排在最前
+                let g = 13.0;
+                let gap = 3.0;
+                let ppp = ctx.pixels_per_point().max(1.0);
+                let size_px = ((g * ppp * 1.7).ceil() as u32).clamp(24, 128);
+                let tid = self.glyph_tex_px(ctx, &sym, size_px);
+                let w_txt = p
+                    .layout_no_wrap(text.clone(), font.clone(), dim_c())
+                    .size()
+                    .x;
+                match tid {
+                    Some(tid) => {
+                        let x0 = rect.right() - (g + gap + w_txt);
+                        p.image(
+                            tid,
+                            Rect::from_center_size(pos2(x0 + g / 2.0, cy), vec2(g, g)),
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        p.text(
+                            pos2(x0 + g + gap, cy),
+                            Align2::LEFT_CENTER,
+                            text,
+                            font.clone(),
+                            dim_c(),
+                        );
+                    }
+                    None => {
+                        p.text(
+                            pos2(rect.right(), cy),
+                            Align2::RIGHT_CENTER,
+                            text,
+                            font.clone(),
+                            dim_c(),
+                        );
+                    }
+                }
+            }
+            Some((None, text)) => {
+                p.text(
+                    pos2(rect.right(), cy),
+                    Align2::RIGHT_CENTER,
+                    text,
+                    font.clone(),
+                    dim_c(),
+                );
+            }
+            None => {
+                p.text(
+                    pos2(rect.right(), cy),
+                    Align2::RIGHT_CENTER,
+                    format!("{} - {}", self.shown.len(), self.title),
+                    font,
+                    dim_c(),
+                );
+            }
+        }
     }
 
     fn pages(&self) -> usize {
@@ -2272,14 +2608,14 @@ impl App {
             // 命中目标窗口；开了“剪贴板”就再写一份到系统剪贴板
             if self.set.clipboard {
                 win::set_clipboard(sym);
-                self.toast = Some((format!("已输入 {} · 已复制到剪贴板", sym), Instant::now()));
+                self.toast = Some(Toast::with_sym(sym, "已输入 · 已复制"));
             } else {
-                self.toast = Some((format!("已输入 {}", sym), Instant::now()));
+                self.toast = Some(Toast::with_sym(sym, "已输入"));
             }
         } else {
             win::set_clipboard(sym);
             let _ = ctx;
-            self.toast = Some((format!("已复制 {}", sym), Instant::now()));
+            self.toast = Some(Toast::with_sym(sym, "已复制"));
         }
         self.dirty = true;
         self.need_save = true;
@@ -2322,7 +2658,56 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(90));
+
+        // 隐藏启动协调：定位窗口、收后台字形/进程结果、门禁齐了再请求隐藏绘制
+        self.ensure_window(ctx);
+        if win::starting() && win::hwnd_valid() && win::is_shown(self.hwnd) {
+            win::finish_startup();
+            trace::mark("window first shown");
+        }
+        self.drain_proc(ctx);
+        if !self.boot.requested {
+            self.boot.requested = true;
+            self.request_boot_glyphs(ctx);
+        }
+        if self.glyphs.is_none() {
+            // 趁后台预热字形时把 UI 线程渲染器也建好，避免首次翻页再付初始化开销
+            self.glyphs = glyph::GlyphRenderer::new();
+            trace::mark(&format!("ui glyph renderer ready={}", self.glyphs.is_some()));
+        }
+        if !self.boot.waited {
+            // 首帧 ui 前等后台字形就绪：这样首帧直接画完整界面，由 eframe
+            // post_rendering 唯一一次显示窗口，避免先短暂显示再隐藏造成焦点闪烁。
+            self.boot.waited = true;
+            let deadline = Instant::now() + Duration::from_millis(300);
+            self.drain_prefetch(ctx);
+            while !self.boot.required.is_empty() && Instant::now() < deadline {
+                if !self.positioned {
+                    self.ensure_window(ctx);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                self.drain_prefetch(ctx);
+            }
+            if !self.boot.required.is_empty() {
+                trace::mark(&format!(
+                    "boot glyph wait timeout left={}",
+                    self.boot.required.len()
+                ));
+                self.boot.required.clear();
+            } else {
+                trace::mark("boot glyphs ready");
+                // 首屏字形已全部收齐：释放 worker 线程与各自渲染器
+                self.prefetch = None;
+            }
+        }
+        self.drain_prefetch(ctx);
+        self.update_target();
+
+        if win::starting() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(90));
+        }
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2337,96 +2722,11 @@ impl eframe::App for App {
             apply_visuals(ctx, dark());
         }
 
-        if !win::hwnd_valid() {
-            if let Some(h) = win::find_self("WindInput_Symbol") {
-                self.hwnd = h;
-                // 此刻 hwnd 才有效：把配置里的置顶值真正套用一次
-                win::set_topmost(self.set.topmost);
-            }
-        }
-        if win::hwnd_valid() && !self.positioned {
-            self.positioned = true;
-            let ppp = ctx.pixels_per_point();
-            let ww = (win_w(self.set.cols.clamp(4, 20)) * ppp) as i32;
-            let hh = ((if self.collapsed {
-                H_COLLAPSED
-            } else {
-                win_h(self.set.rows.max(1))
-            }) * ppp) as i32;
-            match self.set.pos {
-                Some([x, y]) => {
-                    let ok = match win::work_area() {
-                        Some(w) => {
-                            x > w.left - 40
-                                && y > w.top - 20
-                                && x < w.right - 120
-                                && y < w.bottom - 60
-                        }
-                        None => true,
-                    };
-                    if ok {
-                        win::move_to(self.hwnd, x, y);
-                        win::clamp_work_area(self.hwnd);
-                    } else {
-                        win::place_bottom_right(self.hwnd, ww, hh, (20.0 * ppp) as i32);
-                    }
-                }
-                None => win::place_bottom_right(self.hwnd, ww, hh, (20.0 * ppp) as i32),
-            }
-        }
+        self.ensure_window(ctx);
 
         if win::hwnd_valid() {
             // 让热键线程的“当前是否显示”与真实窗口状态一致（例如用户从任务栏最小化了）
             win::VISIBLE.store(win::is_shown(self.hwnd), std::sync::atomic::Ordering::Relaxed);
-        }
-
-        // 记录外部目标窗口（自己在最前时不更新）
-        let fg = win::foreground();
-        if !fg.0.is_null() && fg.0 as isize != self.hwnd.0 as isize {
-            self.target = fg.0 as isize;
-        }
-        // 目标进程名：换了目标或过了一秒就重新取一次
-        if self.target != self.proc_for {
-            self.proc_for = self.target;
-            self.proc_at = Instant::now();
-            self.proc_name = if self.target != 0 {
-                win::process_name(HWND(self.target as *mut _))
-            } else {
-                String::new()
-            };
-            // 换了目标才重新取图标（取不到就不显示，底栏只放名字）
-            self.proc_icon = None;
-            if self.target != 0 {
-                let h = HWND(self.target as *mut _);
-                if let Some((w, hh, px)) = win::file_icon(&win::process_path(h)) {
-                    if w > 0 && hh > 0 && px.len() >= w * hh * 4 {
-                        // 给图标四周补 2px 透明边：不少 exe 的圆形图标正好顶到
-                        // 位图边缘，缩到小尺寸后右下会是硬切边，看着像被裁掉。
-                        let pad = 2usize;
-                        let (pw, ph) = (w + pad * 2, hh + pad * 2);
-                        let mut pixels = vec![Color32::TRANSPARENT; pw * ph];
-                        for y in 0..hh {
-                            for x in 0..w {
-                                let i = (y * w + x) * 4;
-                                pixels[(y + pad) * pw + x + pad] = Color32::from_rgba_unmultiplied(
-                                    px[i], px[i + 1], px[i + 2], px[i + 3],
-                                );
-                            }
-                        }
-                        let img = egui::ColorImage::new([pw, ph], pixels);
-                        self.proc_icon = Some(ctx.load_texture(
-                            format!("procid-{}", self.target),
-                            img,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                    }
-                }
-            }
-        } else if self.proc_at.elapsed() > Duration::from_secs(1) {
-            self.proc_at = Instant::now();
-            if self.target != 0 {
-                self.proc_name = win::process_name(HWND(self.target as *mut _));
-            }
         }
 
         // 录制显隐热键：用 egui 的按键事件（比轮询物理键可靠）
@@ -2652,14 +2952,22 @@ impl eframe::App for App {
         }
 
         // 行列数 / 折叠状态决定窗口大小（启动时也生效）
-        let want = vec2(
-            win_w(self.set.cols.clamp(4, 20)),
-            if self.collapsed {
-                H_COLLAPSED
-            } else {
-                win_h(self.set.rows.max(1))
-            },
-        );
+        let want = panel_size(self.set.cols, self.set.rows, self.collapsed);
+        if !self.size_synced && self.positioned && win::hwnd_valid() {
+            if let Some(r) = win::get_rect(self.hwnd) {
+                self.size_synced = true;
+                let ppp = ctx.pixels_per_point().max(1.0);
+                let aw = r.right - r.left;
+                let ah = r.bottom - r.top;
+                let ew = (want.x * ppp).round() as i32;
+                let eh = (want.y * ppp).round() as i32;
+                if (aw - ew).abs() > 2 || (ah - eh).abs() > 2 {
+                    self.win_size = (want.x, want.y);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
+                    self.clamp_at = Some(Instant::now() + Duration::from_millis(160));
+                }
+            }
+        }
         if (self.win_size.0 - want.x).abs() > 0.5 || (self.win_size.1 - want.y).abs() > 0.5 {
             self.win_size = (want.x, want.y);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
@@ -3169,7 +3477,7 @@ fn stepper_row(ui: &mut egui::Ui, r: Rect, id: &str, label: &str, val: &str) -> 
     );
     let mut d = 0;
     for (k, (rect, txt, delta)) in [(minus, "-", -1), (plus, "+", 1)].iter().enumerate() {
-        let resp = ui.interact(*rect, Id::new((id, k)), Sense::click());
+        let resp = ui.interact(*rect, Id::unique((id, k)), Sense::click());
         if resp.hovered() {
             p.rect_filled(*rect, Rounding::same(5.0), menu_hover());
         }
@@ -3197,7 +3505,7 @@ fn stepper_row(ui: &mut egui::Ui, r: Rect, id: &str, label: &str, val: &str) -> 
 /// 设置面板底部的小按钮
 fn pop_btn(ui: &mut egui::Ui, r: Rect, id: &str, label: &str) -> bool {
     let p = ui.painter().clone();
-    let resp = ui.interact(r, Id::new(id), Sense::click());
+    let resp = ui.interact(r, Id::unique(id), Sense::click());
     let fill = if resp.hovered() { menu_hover() } else { card() };
     p.rect(r, Rounding::same(6.0), fill, Stroke::new(1.0, menu_border()), egui::StrokeKind::Middle);
     p.text(
@@ -3236,31 +3544,22 @@ fn apply_visuals(ctx: &egui::Context, d: bool) {
 
 /// 中文字体（页签/胶囊/状态条都是中文）：直接读系统完整字体，
 /// 以后往符号库里加任何生僻字/新符号都不会有缺字限制。
-fn install_fonts(ctx: &egui::Context) {
-    let cands = [
-        "C:/Windows/Fonts/msyh.ttc",
-        "C:/Windows/Fonts/msyhl.ttc",
-        "C:/Windows/Fonts/simhei.ttf",
-        "C:/Windows/Fonts/simsun.ttc",
-    ];
+fn install_fonts(ctx: &egui::Context, cjk: Option<Vec<u8>>) {
     let mut fonts = egui::FontDefinitions::default();
-    for path in cands {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk".to_owned(), egui::FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .get_mut(&egui::FontFamily::Proportional)
-                .unwrap()
-                .insert(0, "cjk".to_owned());
-            fonts
-                .families
-                .get_mut(&egui::FontFamily::Monospace)
-                .unwrap()
-                .push("cjk".to_owned());
-            break;
-        }
+    if let Some(bytes) = cjk {
+        fonts
+            .font_data
+            .insert("cjk".to_owned(), egui::FontData::from_owned(bytes).into());
+        fonts
+            .families
+            .get_mut(&egui::FontFamily::Proportional)
+            .unwrap()
+            .insert(0, "cjk".to_owned());
+        fonts
+            .families
+            .get_mut(&egui::FontFamily::Monospace)
+            .unwrap()
+            .push("cjk".to_owned());
     }
     ctx.set_fonts(fonts);
 }

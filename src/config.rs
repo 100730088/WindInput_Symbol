@@ -25,19 +25,6 @@ pub struct Entry {
     pub names: Vec<String>,
 }
 
-impl Entry {
-    pub fn first_name(&self) -> &str {
-        self.names.first().map(|s| s.as_str()).unwrap_or("")
-    }
-    pub fn label(&self) -> String {
-        if self.names.is_empty() {
-            self.sym.clone()
-        } else {
-            self.names.join(" / ")
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Sub {
     pub name: String,
