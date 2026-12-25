@@ -1,20 +1,22 @@
 # -*- coding: utf-8 -*-
-"""用 Unicode 官方 emoji-test.txt(18.0) + CLDR 中文注解，重建 symbols.json 的「Emoji表情」分类。
+"""用 Unicode 官方 emoji-test.txt(18.0) + CLDR 中文注解，重建方案文件（Releases/data/键影.json）的「Emoji表情」分类。
 
 - 只取 fully-qualified、排除 Component、排除肤色(1F3FB..1F3FF)与发色(1F9B0..1F9B3)变体
 - 9 个官方大类映射到原配置的 9 个中文子组
 - 名称：CLDR 中文短名（tts）优先，其次原配置中文名；再补原配置别名 + CLDR 关键词 + 英文名
 """
 import json
+import os
 import re
 import shutil
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 
-BASE = 'D:/WorkBuddy/2026-12-07-13-03-09/'
-CFG = BASE + 'WindInput_Symbol/symbols.json'
-TEST = BASE + 'analysis/emoji-test.txt'
-ZH = BASE + 'analysis/zh_annotations.xml'
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+CFG = os.path.join(ROOT, 'Releases', 'data', '键影.json')
+TEST = os.path.join(HERE, 'emoji-test.txt')
+ZH = os.path.join(HERE, 'zh_annotations.xml')
 
 SKIN = set(range(0x1F3FB, 0x1F400))
 HAIR = {0x1F9B0, 0x1F9B1, 0x1F9B2, 0x1F9B3}
@@ -88,7 +90,7 @@ for sub, arr in cfg['Emoji表情'].items():
 # ---------- 3.5 字体覆盖：系统 Segoe UI Emoji + 随程序附带的 Noto Color Emoji ----------
 from fontTools.ttLib import TTFont
 _seg = TTFont(r'C://Windows//Fonts//seguiemj.ttf', fontNumber=0, lazy=True).getBestCmap()
-_noto = TTFont(BASE + 'analysis/fonts/NotoColorEmoji.ttf', fontNumber=0, lazy=True).getBestCmap()
+_noto = TTFont(os.path.join(HERE, 'fonts', 'NotoColorEmoji.ttf'), fontNumber=0, lazy=True).getBestCmap()
 def _ok(cp, cmap):
     return cp in (0x200D, 0xFE0F, 0xFE0E) or cp in cmap
 def supported(cps):
@@ -136,7 +138,7 @@ for sub, arr in cfg['Emoji表情'].items():
 
 cfg['Emoji表情'] = new
 
-shutil.copy(CFG, BASE + 'analysis/symbol_before_emoji.json')
+shutil.copy(CFG, os.path.join(ROOT, 'docs', '_archive', 'symbol_before_emoji.json'))
 json.dump(cfg, open(CFG, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
 
 tot = 0

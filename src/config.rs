@@ -1,7 +1,9 @@
 //! 配置读取：symbols.json（一级 → 二级 → 符号三元组）+ config.json（界面设置）
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// 数据目录（与程序同级）：方案 *.json 与 NotoColorEmoji.ttf 都放这里
 pub const DATA_DIR: &str = "data";
@@ -15,14 +17,47 @@ pub const CONFIG_FILE: &str = "config.json";
 const SYMBOL_FILE_OLD: &str = "符影分类配置.json";
 const CONFIG_FILE_OLD: &str = "设置.json";
 
+/// 符号条目：字段用 Arc 共享，方案树 / 全量索引 / 当前视图可廉价克隆
 #[derive(Clone, Debug)]
 pub struct Entry {
     /// 码位串，如 "U+1F3F3 U+FE0F U+200D U+1F308"
-    pub cp: String,
+    pub cp: Arc<str>,
     /// 符号本体（可能多码位）
-    pub sym: String,
+    pub sym: Arc<str>,
     /// 名称（可多个别名）
-    pub names: Vec<String>,
+    pub names: Arc<[Arc<str>]>,
+    /// 首次搜索时懒构建的小写「别名 + 码位」拼串，所有克隆共享
+    search_hay: Arc<OnceLock<Arc<str>>>,
+}
+
+impl Entry {
+    /// 收藏/常用里没有对应方案条目的符号
+    pub fn bare(sym: Arc<str>) -> Self {
+        Self {
+            cp: Arc::from(""),
+            sym,
+            names: Arc::from([]),
+            search_hay: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// 小写「别名（空格分隔）\\0 小写码位」，供搜索热路径一次 contains
+    pub fn search_hay(&self) -> &str {
+        self.search_hay
+            .get_or_init(|| {
+                let mut s = String::new();
+                for n in self.names.iter() {
+                    if !s.is_empty() {
+                        s.push(' ');
+                    }
+                    s.push_str(&n.to_lowercase());
+                }
+                s.push('\0');
+                s.push_str(&self.cp.to_lowercase());
+                Arc::<str>::from(s)
+            })
+            .as_ref()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -88,17 +123,35 @@ impl Config {
         Config { cats }
     }
 
-    /// 全部符号按出现顺序去重（用于搜索、主页）
-    pub fn all_entries(&self) -> Vec<Entry> {
-        let mut out = Vec::new();
-        for c in &self.cats {
+}
+
+/// 方案派生索引：按符号去重的条目列表 + 符号查找表，随方案只建一次
+#[derive(Default)]
+pub struct SchemeIndex {
+    /// 按符号去重（保持首次出现顺序），供搜索与「全部符号」使用
+    pub unique: Vec<Entry>,
+    /// 符号 → 条目，供收藏 / 常用查找
+    pub by_sym: HashMap<Arc<str>, Entry>,
+}
+
+impl SchemeIndex {
+    pub fn from_config(cfg: &Config) -> Self {
+        let mut unique = Vec::new();
+        let mut by_sym = HashMap::new();
+        for c in &cfg.cats {
             for s in &c.subs {
                 for e in &s.entries {
-                    out.push(e.clone());
+                    if let std::collections::hash_map::Entry::Vacant(v) =
+                        by_sym.entry(e.sym.clone())
+                    {
+                        let item = e.clone();
+                        v.insert(item.clone());
+                        unique.push(item);
+                    }
                 }
             }
         }
-        out
+        Self { unique, by_sym }
     }
 }
 
@@ -106,59 +159,69 @@ fn parse_entry(v: &Value) -> Option<Entry> {
     match v {
         // ["U+02D9", "˙", ["上标点"]]
         Value::Array(a) if a.len() >= 2 => {
-            let cp = a.first().and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let sym = a.get(1).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let cp: Arc<str> = a.first().and_then(|x| x.as_str()).unwrap_or("").into();
+            let sym: Arc<str> = a.get(1).and_then(|x| x.as_str()).unwrap_or("").into();
             let mut names = Vec::new();
             if let Some(nv) = a.get(2) {
                 match nv {
                     Value::Array(list) => {
                         for n in list {
                             if let Some(s) = n.as_str() {
-                                names.push(s.to_string());
+                                names.push(Arc::<str>::from(s));
                             }
                         }
                     }
-                    Value::String(s) => names.push(s.clone()),
+                    Value::String(s) => names.push(Arc::<str>::from(s.as_str())),
                     _ => {}
                 }
             }
             if sym.is_empty() {
                 return None;
             }
-            Some(Entry { cp, sym, names })
+            Some(Entry {
+                cp,
+                sym,
+                names: names.into(),
+                search_hay: Arc::new(OnceLock::new()),
+            })
         }
         // {"码位":..,"符号":..,"名称":..} 兼容旧对象写法
         Value::Object(o) => {
-            let sym = o
+            let sym: Arc<str> = o
                 .get("符号")
                 .or_else(|| o.get("sym"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
-                .to_string();
+                .into();
             if sym.is_empty() {
                 return None;
             }
-            let cp = o
+            let cp: Arc<str> = o
                 .get("码位")
                 .or_else(|| o.get("cp"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
-                .to_string();
+                .into();
             let mut names = Vec::new();
             if let Some(nv) = o.get("名称").or_else(|| o.get("names")) {
                 match nv {
                     Value::Array(l) => {
                         for n in l {
                             if let Some(s) = n.as_str() {
-                                names.push(s.to_string());
+                                names.push(Arc::<str>::from(s));
                             }
                         }
                     }
-                    Value::String(s) => names.push(s.clone()),
+                    Value::String(s) => names.push(Arc::<str>::from(s.as_str())),
                     _ => {}
                 }
             }
-            Some(Entry { cp, sym, names })
+            Some(Entry {
+                cp,
+                sym,
+                names: names.into(),
+                search_hay: Arc::new(OnceLock::new()),
+            })
         }
         _ => None,
     }

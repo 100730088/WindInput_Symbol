@@ -12,6 +12,7 @@ mod trace;
 mod win;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -246,23 +247,25 @@ fn apply_launch_args(set: &mut Settings, cfg: &Config, args: &[String]) {
 }
 
 struct StartupPreload {
-    font_bytes: Option<Vec<u8>>,
+    cjk_font: Option<Arc<glyph::MappedFont>>,
     scheme: String,
     schemes: Vec<String>,
     cfg_path: PathBuf,
     cfg: Result<Config, String>,
-    all: Vec<Entry>,
+    idx: config::SchemeIndex,
 }
 
-fn load_cjk_font() -> Option<Vec<u8>> {
+static CJK_FONT: std::sync::OnceLock<Option<Arc<glyph::MappedFont>>> = std::sync::OnceLock::new();
+
+fn load_cjk_font() -> Option<Arc<glyph::MappedFont>> {
     for path in [
         "C:/Windows/Fonts/msyh.ttc",
         "C:/Windows/Fonts/msyhl.ttc",
         "C:/Windows/Fonts/simhei.ttf",
         "C:/Windows/Fonts/simsun.ttc",
     ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            return Some(bytes);
+        if let Some(font) = glyph::map_font(std::path::Path::new(path)) {
+            return Some(font);
         }
     }
     None
@@ -270,7 +273,7 @@ fn load_cjk_font() -> Option<Vec<u8>> {
 
 fn load_startup_preload(set_scheme: &str) -> StartupPreload {
     let started = Instant::now();
-    let font_bytes = load_cjk_font();
+    let cjk_font = load_cjk_font();
     let font_ms = started.elapsed().as_secs_f64() * 1000.0;
     let schemes = config::list_schemes();
     let mut scheme = set_scheme.trim().to_string();
@@ -281,9 +284,9 @@ fn load_startup_preload(set_scheme: &str) -> StartupPreload {
         scheme = schemes[0].clone();
     }
     let (cfg_path, cfg) = config::load_scheme(&scheme);
-    let all = match &cfg {
-        Ok(c) => c.all_entries(),
-        Err(_) => Vec::new(),
+    let idx = match &cfg {
+        Ok(c) => config::SchemeIndex::from_config(c),
+        Err(_) => config::SchemeIndex::default(),
     };
     trace::mark(&format!(
         "startup preload done font={:.1}ms total={:.1}ms",
@@ -291,12 +294,12 @@ fn load_startup_preload(set_scheme: &str) -> StartupPreload {
         started.elapsed().as_secs_f64() * 1000.0
     ));
     StartupPreload {
-        font_bytes,
+        cjk_font,
         scheme,
         schemes,
         cfg_path,
         cfg,
-        all,
+        idx,
     }
 }
 
@@ -358,27 +361,63 @@ fn glyph_key(sym: &str, size_px: u32) -> String {
     format!("{}@{}@{}", sym, size_px, if dark() { 1 } else { 0 })
 }
 
+/// 字形纹理缓存键：按符号分桶，查表时直接用 &str，避免每帧拼 String
+type GlyphTexMap = HashMap<Arc<str>, HashMap<(u32, bool), egui::TextureHandle>>;
+
+struct TexKey {
+    sym: Arc<str>,
+    size_px: u32,
+    dark: bool,
+}
+
+impl TexKey {
+    fn parse(key: &str) -> Option<Self> {
+        let (sym_size, dark) = key.rsplit_once('@')?;
+        let (sym, size_px) = sym_size.rsplit_once('@')?;
+        Some(Self {
+            sym: Arc::from(sym),
+            size_px: size_px.parse().ok()?,
+            dark: dark == "1",
+        })
+    }
+}
+
+fn has_glyph_tex(tex: &GlyphTexMap, key: &str) -> bool {
+    TexKey::parse(key).is_some_and(|k| {
+        tex.get(&k.sym)
+            .is_some_and(|m| m.contains_key(&(k.size_px, k.dark)))
+    })
+}
+
 fn put_glyph_tex(
     ctx: &egui::Context,
-    tex: &mut HashMap<String, egui::TextureHandle>,
-    order: &mut Vec<String>,
+    tex: &mut GlyphTexMap,
+    order: &mut Vec<TexKey>,
     key: String,
     img: egui::ColorImage,
-) -> TextureId {
+) -> Option<TextureId> {
     const TEX_LIMIT: usize = 1500;
     const TEX_EVICT: usize = 128;
-    let h = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
+    let tk = TexKey::parse(&key)?;
+    let h = ctx.load_texture(key, img, egui::TextureOptions::LINEAR);
     let id = h.id();
     // 到达上限时只淘汰最早插入的一批，避免整批清空导致翻页卡顿尖峰
-    if tex.len() >= TEX_LIMIT {
+    if order.len() >= TEX_LIMIT {
         let n = TEX_EVICT.min(order.len());
         for old in order.drain(..n) {
-            tex.remove(&old);
+            if let Some(inner) = tex.get_mut(&old.sym) {
+                inner.remove(&(old.size_px, old.dark));
+                if inner.is_empty() {
+                    tex.remove(&old.sym);
+                }
+            }
         }
     }
-    tex.insert(key.clone(), h);
-    order.push(key);
-    id
+    tex.entry(tk.sym.clone())
+        .or_default()
+        .insert((tk.size_px, tk.dark), h);
+    order.push(tk);
+    Some(id)
 }
 
 /// 底栏右侧的瞬时提示：符号走彩色字形纹理排在最前，后面文字用 UI 字体
@@ -468,19 +507,19 @@ struct App {
 
     shown: Vec<Entry>,
     /// 符号 → 所属分类路径（一级>二级），同一符号可挂多个分类
-    cat_paths: Option<HashMap<String, Vec<String>>>,
+    cat_paths: Option<HashMap<Arc<str>, Vec<String>>>,
     title: String,
     dirty: bool,
-    all: Vec<Entry>,
+    idx: config::SchemeIndex,
 
     glyphs: Option<glyph::GlyphRenderer>,
     prefetch: Option<glyph_prefetch::GlyphPrefetch>,
     proc: proc_info::ProcService,
     proc_seq: u64,
     boot: Boot,
-    tex: HashMap<String, egui::TextureHandle>,
+    tex: GlyphTexMap,
     /// 纹理的插入顺序，容量到达上限时淘汰最早的一批（而不是整批清空）
-    tex_order: Vec<String>,
+    tex_order: Vec<TexKey>,
     all_total: usize,
 
     hwnd: HWND,
@@ -527,14 +566,14 @@ impl App {
         prefetch.attach_ctx(cc.egui_ctx.clone());
         let proc = proc_info::ProcService::spawn(cc.egui_ctx.clone());
         let StartupPreload {
-            font_bytes,
+            cjk_font,
             scheme,
             schemes,
             cfg_path,
             cfg: cfg_res,
-            all,
+            idx,
         } = preload;
-        install_fonts(&cc.egui_ctx, font_bytes);
+        install_fonts(&cc.egui_ctx, cjk_font);
         trace::mark("fonts installed");
         unsafe {
             use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -562,7 +601,7 @@ impl App {
         win::set_hotkey(win::parse_hotkey(&set.hotkey));
         // 置顶开关：先把值存进静态量，拿到 hwnd 后再真正套用
         win::set_topmost(set.topmost);
-        trace::mark(&format!("all entries ready n={}", all.len()));
+        trace::mark(&format!("all entries ready n={}", idx.unique.len()));
         let init_size = panel_size(set.cols, set.rows, set.collapsed);
         let mut app = App {
             cfg,
@@ -603,7 +642,7 @@ impl App {
             shown: Vec::new(),
             title: String::new(),
             dirty: true,
-            all,
+            idx,
             cat_paths: None,
             glyphs: None,
             prefetch: Some(prefetch),
@@ -746,7 +785,7 @@ impl App {
                     if self.boot.required.remove(&key) {
                         ready += 1;
                         put_glyph_tex(ctx, &mut self.tex, &mut self.tex_order, key, image);
-                    } else if !self.tex.contains_key(&key) {
+                    } else if !has_glyph_tex(&self.tex, &key) {
                         put_glyph_tex(ctx, &mut self.tex, &mut self.tex_order, key, image);
                     }
                 }
@@ -774,7 +813,7 @@ impl App {
         if !self.collapsed {
             let per = (self.set.cols.clamp(4, 20) * self.set.rows.clamp(1, 16)).max(1);
             for e in self.shown.iter().take(per) {
-                syms.push(e.sym.clone());
+                syms.push(e.sym.to_string());
             }
         }
         let ink = ink();
@@ -804,47 +843,31 @@ impl App {
     // ---------------- 数据 ----------------
 
     fn rebuild(&mut self) {
+        let t0 = Instant::now();
         self.shown.clear();
         let q = self.query.trim().to_lowercase();
         if !q.is_empty() {
-            let mut seen = std::collections::HashSet::new();
-            for e in &self.all {
-                if !seen.insert(e.sym.clone()) {
-                    continue;
-                }
-                let hay = e.names.join(" ").to_lowercase();
-                if hay.contains(&q) || e.sym.contains(&q) || e.cp.to_lowercase().contains(&q) {
+            for e in &self.idx.unique {
+                if e.search_hay().contains(&q) || e.sym.contains(&q) {
                     self.shown.push(e.clone());
                 }
             }
             self.title = "搜索结果".into();
         } else if self.fav {
-            let by_sym: HashMap<&str, &Entry> =
-                self.all.iter().map(|e| (e.sym.as_str(), e)).collect();
-            for s in self.set.favs.clone() {
-                if let Some(e) = by_sym.get(s.as_str()) {
-                    self.shown.push((*e).clone());
+            for s in &self.set.favs {
+                if let Some(e) = self.idx.by_sym.get(s.as_str()) {
+                    self.shown.push(e.clone());
                 } else if !s.is_empty() {
-                    self.shown.push(Entry {
-                        cp: String::new(),
-                        sym: s.clone(),
-                        names: vec![],
-                    });
+                    self.shown.push(Entry::bare(Arc::from(s.as_str())));
                 }
             }
             self.title = "收藏夹".into();
         } else if self.home {
-            let by_sym: HashMap<&str, &Entry> =
-                self.all.iter().map(|e| (e.sym.as_str(), e)).collect();
-            for s in self.set.recent.clone() {
-                if let Some(e) = by_sym.get(s.as_str()) {
-                    self.shown.push((*e).clone());
+            for s in &self.set.recent {
+                if let Some(e) = self.idx.by_sym.get(s.as_str()) {
+                    self.shown.push(e.clone());
                 } else if !s.is_empty() {
-                    self.shown.push(Entry {
-                        cp: String::new(),
-                        sym: s.clone(),
-                        names: vec![],
-                    });
+                    self.shown.push(Entry::bare(Arc::from(s.as_str())));
                 }
             }
             self.title = "常用符号".into();
@@ -852,7 +875,7 @@ impl App {
             // 一级选了「全部」
             match self.cur_sub() {
                 0 => {
-                    self.shown = dedup_entries(&self.all);
+                    self.shown = self.idx.unique.clone();
                     self.title = "全部符号".into();
                 }
                 k => match self.flat_sub(k) {
@@ -864,7 +887,7 @@ impl App {
                     }
                     None => {
                         self.set.sub_all = 0;
-                        self.shown = dedup_entries(&self.all);
+                        self.shown = self.idx.unique.clone();
                         self.title = "全部符号".into();
                     }
                 },
@@ -887,6 +910,14 @@ impl App {
             }
         }
         self.dirty = false;
+        if std::env::var_os("WIS_REBUILD_TRACE").is_some() {
+            trace::mark(&format!(
+                "rebuild q={:?} shown={} {:.3}ms",
+                self.query,
+                self.shown.len(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
     }
 
     /// 切换方案：重新读 data/<名字>.json，重建全部符号与分类路径
@@ -908,7 +939,7 @@ impl App {
         self.cfg_err = None;
         self.scheme = name.to_string();
         self.set.scheme = name.to_string();
-        self.all = self.cfg.all_entries();
+        self.idx = config::SchemeIndex::from_config(&self.cfg);
         self.cat_paths = None;
         self.all_total = self.cfg.cats.iter().map(|c| c.count).sum();
         // 旧方案里的分类下标可能越界，统一夹回有效范围
@@ -1078,8 +1109,12 @@ impl App {
     /// 贴图：按指定位图边长渲染并缓存（底栏小字号与格子共用同一套渲染/缓存）
     fn glyph_tex_px(&mut self, ctx: &egui::Context, sym: &str, size_px: u32) -> Option<TextureId> {
         // 主题也算进缓存键：深浅两套墨水色各自一份纹理，切换时不会串色
-        let key = glyph_key(sym, size_px);
-        if let Some(t) = self.tex.get(&key) {
+        let is_dark = dark();
+        if let Some(t) = self
+            .tex
+            .get(sym)
+            .and_then(|m| m.get(&(size_px, is_dark)))
+        {
             return Some(t.id());
         }
         if self.glyphs.is_none() {
@@ -1090,13 +1125,13 @@ impl App {
         let r = self.glyphs.as_mut()?;
         let bmp = r.render(sym, size_px, ink())?;
         let img = glyph::to_color_image(&bmp);
-        Some(put_glyph_tex(
+        put_glyph_tex(
             ctx,
             &mut self.tex,
             &mut self.tex_order,
-            key,
+            glyph_key(sym, size_px),
             img,
-        ))
+        )
     }
 
     // ---------------- 界面 ----------------
@@ -2405,7 +2440,7 @@ impl App {
                 // 右击：在光标处弹「复制符号 / 复制符号名 / 加入收藏」
                 let at = resp.interact_pointer_pos().unwrap_or(r.center());
                 let desc = tip_names(&self.shown[idx].names).join(" / ");
-                ctx_hit = Some((at, sym.clone(), desc));
+                ctx_hit = Some((at, sym.to_string(), desc));
             }
             // 双击发送（默认）还是单击发送，由主页菜单里的「双击发送」决定
             let fire = if self.set.dbl {
@@ -2414,7 +2449,7 @@ impl App {
                 resp.clicked()
             };
             if fire {
-                clicked = Some(sym);
+                clicked = Some(sym.to_string());
             }
         }
         if ctx_hit.is_some() {
@@ -2696,6 +2731,11 @@ impl eframe::App for App {
                 self.boot.required.clear();
             } else {
                 trace::mark("boot glyphs ready");
+                if let Some((touched, total, ws_kb)) = glyph::mapped_font_status() {
+                    trace::mark(&format!(
+                        "mmap font resident={touched}/{total} pages working_set={ws_kb}KB"
+                    ));
+                }
                 // 首屏字形已全部收齐：释放 worker 线程与各自渲染器
                 self.prefetch = None;
             }
@@ -2711,6 +2751,15 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if root_ui.ctx().cumulative_frame_nr() == 2 {
+            if let Some(Some(font)) = CJK_FONT.get() {
+                trace::mark(&format!(
+                    "mmap cjk resident={}/{} pages",
+                    font.resident_pages(),
+                    font.total_pages()
+                ));
+            }
+        }
         let ctx_clone = root_ui.ctx().clone();
         let ctx = &ctx_clone;
         // 定时唤醒：窗口隐藏时也要靠它轮询全局热键
@@ -3405,12 +3454,12 @@ fn help_contents(ui: &mut egui::Ui) {
 
 /// 提示框内容：Unicode 与分类用 11px，名称 13px，全部居中
 /// 悬停提示与右键「复制符号名」共用的名称列表：最多取 3 条，跳过形如「A / B」的合并项
-fn tip_names(names: &[String]) -> Vec<String> {
+fn tip_names(names: &[Arc<str>]) -> Vec<String> {
     names
         .iter()
         .take(3)
         .filter(|n| !n.contains(" / "))
-        .cloned()
+        .map(|n| n.to_string())
         .collect()
 }
 
@@ -3432,8 +3481,8 @@ fn tip_contents(ui: &mut egui::Ui, cp: &str, names: &[String], fav: bool, paths:
 }
 
 /// 符号 → 所属分类路径（一级>二级）。同一符号可挂在多个二级分类下，按配置顺序保留。
-fn build_cat_paths(cfg: &Config) -> HashMap<String, Vec<String>> {
-    let mut m: HashMap<String, Vec<String>> = HashMap::new();
+fn build_cat_paths(cfg: &Config) -> HashMap<Arc<str>, Vec<String>> {
+    let mut m: HashMap<Arc<str>, Vec<String>> = HashMap::new();
     for c in &cfg.cats {
         for s in &c.subs {
             let path = format!("{}>{}", c.name, s.name);
@@ -3446,15 +3495,6 @@ fn build_cat_paths(cfg: &Config) -> HashMap<String, Vec<String>> {
         }
     }
     m
-}
-
-/// 全部符号：按符号本体去重（配置里同一符号可能出现在多个分类）
-fn dedup_entries(all: &[Entry]) -> Vec<Entry> {
-    let mut seen = std::collections::HashSet::new();
-    all.iter()
-        .filter(|e| seen.insert(e.sym.clone()))
-        .cloned()
-        .collect()
 }
 
 /// egui 自带控件（搜索框里的文字、hover 提示气泡）的配色跟着主题走
@@ -3544,12 +3584,13 @@ fn apply_visuals(ctx: &egui::Context, d: bool) {
 
 /// 中文字体（页签/胶囊/状态条都是中文）：直接读系统完整字体，
 /// 以后往符号库里加任何生僻字/新符号都不会有缺字限制。
-fn install_fonts(ctx: &egui::Context, cjk: Option<Vec<u8>>) {
+fn install_fonts(ctx: &egui::Context, cjk: Option<Arc<glyph::MappedFont>>) {
     let mut fonts = egui::FontDefinitions::default();
-    if let Some(bytes) = cjk {
+    if let Some(font) = cjk {
+        let _ = CJK_FONT.set(Some(font.clone()));
         fonts
             .font_data
-            .insert("cjk".to_owned(), egui::FontData::from_owned(bytes).into());
+            .insert("cjk".to_owned(), egui::FontData::from_blob(font, 0).into());
         fonts
             .families
             .get_mut(&egui::FontFamily::Proportional)
@@ -3562,4 +3603,31 @@ fn install_fonts(ctx: &egui::Context, cjk: Option<Vec<u8>>) {
             .push("cjk".to_owned());
     }
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TexKey;
+
+    #[test]
+    fn tex_key_parse() {
+        let k = TexKey::parse("❤️@38@0").unwrap();
+        assert_eq!(&*k.sym, "❤️");
+        assert_eq!(k.size_px, 38);
+        assert!(!k.dark);
+
+        let k = TexKey::parse("❌@45@1").unwrap();
+        assert_eq!(&*k.sym, "❌");
+        assert_eq!(k.size_px, 45);
+        assert!(k.dark);
+
+        // 符号本体含 @ 时仍从右拆两次
+        let k = TexKey::parse("a@b@128@1").unwrap();
+        assert_eq!(&*k.sym, "a@b");
+        assert_eq!(k.size_px, 128);
+        assert!(k.dark);
+
+        assert!(TexKey::parse("invalid").is_none());
+        assert!(TexKey::parse("x@abc@0").is_none());
+    }
 }

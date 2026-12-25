@@ -2,7 +2,7 @@
 
 # WindInput_Symbol —— 符影符号面板（清风输入法符号输入辅助工具）
 
-Windows 符号输入浮窗：5102 个符号双击即打进任何窗口，emoji 彩色渲染，配置文件驱动，单文件 3 MB。
+Windows 符号输入浮窗：5102 个符号双击即打进任何窗口，emoji 彩色渲染，配置文件驱动，单文件约 3.5 MB。
 
 ![浅色](docs/preview.png)&nbsp;&nbsp;![深色](docs/preview_dark.png)
 
@@ -23,7 +23,7 @@ Windows 符号输入浮窗：5102 个符号双击即打进任何窗口，emoji �
 
 ## 使用
 
-到 [Releases](https://github.com/100730088/WindInput_Symbol/releases) 下载最新一版的 zip（当前 `WindInput_Symbol_v1.1.8.zip`），解压后保持 `config.json` 与 `data/` 同级，双击 `WindInput_Symbol.exe` 即可。本仓库的 `Releases\` 目录就是已解压好的自包含运行单元，整个拷走即可运行；`dist\` 里是历版 zip 归档。
+到 [Releases](https://github.com/100730088/WindInput_Symbol/releases) 下载最新一版的 zip（当前 `WindInput_Symbol_v1.1.9.zip`），解压后保持 `config.json` 与 `data/` 同级，双击 `WindInput_Symbol.exe` 即可。本仓库的 `Releases\` 目录就是已解压好的自包含运行单元，整个拷走即可运行；`dist\` 里是历版 zip 归档。
 
 ### 启动参数
 
@@ -39,6 +39,8 @@ WindInput_Symbol.exe [一级分类名] [二级分类名]
 
 ## 从源码构建
 
+需要 Rust 1.85+（`edition = "2024"`）。
+
 ```
 cargo build --release
 ```
@@ -46,7 +48,8 @@ cargo build --release
 产物在 `target\release\windinput_symbol.exe`，改名 `WindInput_Symbol.exe` 覆盖到 `Releases\` 目录运行（该目录已自带 `data\` 与 `config.json`）。
 注意：程序按 exe 所在目录找 `data\` 和 `config.json`（找不到会回退到上一级、上两级和当前工作目录），别把 exe 单独拎出去跑。
 
-release 配置已做体积优化（`opt-level="z"` + LTO + 单 codegen unit + strip + `panic="abort"`），产物约 3.0 MB。
+`build.rs` 用 ⚡ 图标数据（`src/icon_data.rs`）生成多尺寸 PNG 压缩帧 ico，再调 `windres` 链接进 exe 资源；`windres` 不可用时只输出 warning 跳过，窗口图标仍由运行时绘制。
+release 配置已做体积优化（`opt-level="z"` + LTO + 单 codegen unit + strip + `panic="abort"`），产物约 3.5 MB；当前构建零警告。
 
 ## 文件说明
 
@@ -92,10 +95,12 @@ release 配置已做体积优化（`opt-level="z"` + LTO + 单 codegen unit + st
 
 ## 技术说明
 
-- Rust + eframe/egui 0.38 + windows 0.62，无边框透明置顶窗口全手绘，无控制台窗口。
+- Rust（2024 edition）+ eframe/egui 0.38 + windows 0.62，无边框透明置顶窗口全手绘，无控制台窗口；release 构建零警告。
 - 符号渲染：DirectWrite + Direct2D 逐字符画到纹理，先量「墨迹框」再居中/缩放——① ❶ 这类圈数字不切边，楔形文字等超大字形自动缩进格子；深色模式下 Mono 字符用浅色墨水重画。
+- 启动性能：首屏字形由后台线程并行预热（每线程独占渲染器，生成位图后交回 UI 线程上传）；目标窗口进程名与图标异步获取，不让 UI 线程做进程/Shell 调用。设置环境变量 `WIS_STARTUP_TRACE` 可把启动阶段计时写入临时目录的 `wis_startup.log`。
 - 发送：`SendInput` Unicode 直打；目标窗口通过前台窗口判定，图标经 `SHGetFileInfoW` 提取。
 - Emoji 数据按 Unicode 官方 emoji-test.txt（18.0）+ CLDR 中文注解重建，支持中文关键词搜索；不含肤色/发色组合变体。
+- 方案数据与字体子集由 `tools/` 下的脚本生成，脚本输入输出与依赖见 [tools/README.md](tools/README.md)。
 
 ## 目录结构
 
@@ -103,21 +108,35 @@ release 配置已做体积优化（`opt-level="z"` + LTO + 单 codegen unit + st
 WindInput_Symbol/
 ├─ Releases/                   # 发布单元：整个目录拷走即可运行
 │  ├─ WindInput_Symbol.exe
-│  ├─ config.json              # 配置（按 exe 目录定位，程序运行时写）
+│  ├─ config.json              # 配置（按 exe 目录定位，程序运行时写；不进仓库）
 │  ├─ Readme.md                # 面向使用者的完整说明
 │  └─ data/                    # 方案与字体
 │     ├─ 键影.json             # 默认方案：界面结构与符号数据
-│     ├─ Unicode.json
+│     ├─ Unicode.json          # 另一套方案示例（中英文分类）
 │     └─ NotoColorEmoji.ttf    # 备用彩色 emoji 字体（裁剪版）
-├─ dist/                       # 历史发布 zip 归档
-├─ docs/                       # README 引用的截图
-│  └─ _archive/                # 开发期归档与表格材料（不进仓库）
-├─ tools/                      # 数据生成 / 采集脚本、分析材料
+├─ dist/                       # 历史发布 zip 归档（不进仓库）
+├─ docs/
+│  ├─ preview.png / preview_dark.png
+│  └─ _archive/                # 开发期归档、逆向与表格材料、归档脚本索引（不进仓库）
+├─ tools/                      # 数据生成脚本与源数据
+│  ├─ README.md                # 脚本用途、输入输出、依赖说明
+│  ├─ build_emoji.py           # 重建 Emoji 分类（emoji-test + CLDR）
+│  ├─ subset_noto.py           # 重建 Noto 子集字体
+│  ├─ compact_symbols.py       # 方案 JSON 紧凑格式化
+│  ├─ build_symbols_v3.py / nest_config.py / gen_config_v2.py /
+│  │  config_to_flat.py / map_unassigned.py / export_symbols.py   # 建库期一次性转换脚本
+│  ├─ categories.json / emoji-test.txt / zh_annotations.xml       # 源数据
+│  └─ fonts/NotoColorEmoji.ttf # 完整原版字体（裁剪源）
 ├─ src/
 │  ├─ main.rs                  # 窗口、绘制、交互、发送
 │  ├─ config.rs                # 方案与配置解析、路径回退
 │  ├─ glyph.rs                 # 符号 / emoji 渲染
+│  ├─ glyph_prefetch.rs        # 首屏字形并行预热
+│  ├─ proc_info.rs             # 目标进程名与图标异步获取
+│  ├─ icon_data.rs             # ⚡ 图标像素数据（build.rs 与运行时共用）
+│  ├─ trace.rs                 # 可选启动阶段计时（WIS_STARTUP_TRACE → wis_startup.log）
 │  └─ win.rs                   # Windows API 封装
+├─ build.rs                    # 生成并嵌入 exe 图标
 ├─ Cargo.toml / Cargo.lock
 └─ README.md
 ```

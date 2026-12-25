@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""把 symbols.json 重排成紧凑格式：每个符号三元组占一行，其余层级保持 2 空格缩进。"""
+"""把方案 JSON 重排成紧凑格式：每个符号三元组占一行，其余层级保持 2 空格缩进。"""
 import json
 import os
+import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT = os.path.join(os.path.dirname(HERE), 'Releases', 'data', '键影.json')
 
 
 def is_triplet(x):
@@ -54,17 +56,17 @@ def render(x, indent):
 
 
 def main():
-    src = os.path.join(ROOT, 'WindInput_Symbol', 'symbols.json')
-    data = json.load(open(src, encoding='utf-8'))
+    path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT
+    before = os.path.getsize(path)
+    data = json.load(open(path, encoding='utf-8'))
     lines = render(data, 0)
     out = '\n'.join(lines) + '\n'
     reparsed = json.loads(out)
     assert reparsed == data, '重排后数据不一致!'
-    dst = os.path.join(ROOT, 'WindInput_Symbol', 'symbols.json')
-    with open(dst, 'w', encoding='utf-8', newline='\n') as f:
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
         f.write(out)
-    print('原:', os.path.getsize(src), '字节 / 新:', os.path.getsize(dst), '字节')
-    print('校验通过，已写出', dst)
+    print('原:', before, '字节 / 新:', os.path.getsize(path), '字节')
+    print('校验通过，已写出', path)
 
 
 if __name__ == '__main__':

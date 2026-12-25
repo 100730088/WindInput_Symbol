@@ -6,8 +6,12 @@
 //! 从像素里量出真实的墨迹包围盒，再按包围盒缩字号并把墨迹中心对齐到位图中心，
 //! 这样任何字形都不会被切边。
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
-use windows::core::{Interface, PCWSTR};
+use windows::core::{Interface, PCWSTR, implement};
+use windows::Win32::Foundation::{
+    CloseHandle, E_INVALIDARG, FILETIME, GENERIC_READ, HANDLE,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
@@ -19,17 +23,30 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory3, IDWriteFont, IDWriteFontCollection,
-    IDWriteFontSetBuilder1, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    IDWriteFontFileLoader, IDWriteFontFileStream, IDWriteFontFileLoader_Impl,
+    IDWriteFontFileStream_Impl, IDWriteFontSetBuilder1, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
     IWICBitmap, IWICImagingFactory, CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA,
     WICBitmapCacheOnLoad, WICBitmapLockRead,
 };
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileSizeEx, GetFileTime, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING,
+};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
+    PAGE_READONLY,
+};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PSAPI_WORKING_SET_EX_INFORMATION,
+    QueryWorkingSetEx,
+};
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -92,14 +109,234 @@ fn emoji_block(c: char) -> bool {
     )
 }
 
-/// 从字体文件建一个私有字体集合（不走系统安装，纯内存）
+const PAGE: u64 = 4096;
+const FONT_KEY: u32 = 0x57495331; // "WIS1"
+
+/// 只读 mmap 的字体文件：所有渲染线程共享一份映射；
+/// 只有实际读过的 4KB 字形页才缺页进入工作集。
+pub(crate) struct MappedFont {
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+    last_write: u64,
+    _file: HANDLE,
+    _map: HANDLE,
+}
+
+unsafe impl Send for MappedFont {}
+unsafe impl Sync for MappedFont {}
+
+impl AsRef<[u8]> for MappedFont {
+    fn as_ref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.base(), self.len) }
+    }
+}
+
+impl MappedFont {
+    pub(crate) fn open(path: &std::path::Path) -> Option<Self> {
+        unsafe {
+            let p = wide(&path.to_string_lossy());
+            let file = CreateFileW(
+                PCWSTR(p.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .ok()?;
+            let mut size = 0i64;
+            if GetFileSizeEx(file, &mut size).is_err() || size <= 0 {
+                let _ = CloseHandle(file);
+                return None;
+            }
+            let mut ft = FILETIME::default();
+            let _ = GetFileTime(file, None, None, Some(&mut ft));
+            let last_write = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+            let map = match CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null()) {
+                Ok(h) if !h.is_invalid() => h,
+                _ => {
+                    let _ = CloseHandle(file);
+                    return None;
+                }
+            };
+            let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+            if view.Value.is_null() {
+                let _ = CloseHandle(map);
+                let _ = CloseHandle(file);
+                return None;
+            }
+            Some(Self {
+                view,
+                len: size as usize,
+                last_write,
+                _file: file,
+                _map: map,
+            })
+        }
+    }
+
+    fn base(&self) -> *const u8 {
+        self.view.Value as *const u8
+    }
+
+    pub(crate) fn total_pages(&self) -> usize {
+        self.len.div_ceil(PAGE as usize)
+    }
+
+    /// 用 OS 工作集表查本映射里真正常驻的页（Valid 位），不人为触发缺页
+    pub(crate) fn resident_pages(&self) -> usize {
+        let mut info = vec![PSAPI_WORKING_SET_EX_INFORMATION::default(); self.total_pages()];
+        unsafe {
+            let base = self.base();
+            for (i, e) in info.iter_mut().enumerate() {
+                e.VirtualAddress = base.add(i * PAGE as usize) as *mut core::ffi::c_void;
+            }
+            if QueryWorkingSetEx(
+                GetCurrentProcess(),
+                info.as_mut_ptr() as *mut core::ffi::c_void,
+                (info.len() * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+            )
+            .is_err()
+            {
+                return 0;
+            }
+            info.iter()
+                .filter(|e| e.VirtualAttributes.Flags & 1 != 0)
+                .count()
+        }
+    }
+}
+
+impl Drop for MappedFont {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnmapViewOfFile(self.view);
+            let _ = CloseHandle(self._map);
+            let _ = CloseHandle(self._file);
+        }
+    }
+}
+
+#[implement(IDWriteFontFileStream)]
+struct MmapFontStream {
+    font: Arc<MappedFont>,
+}
+
+impl IDWriteFontFileStream_Impl for MmapFontStream_Impl {
+    fn ReadFileFragment(
+        &self,
+        fragmentstart: *mut *mut core::ffi::c_void,
+        fileoffset: u64,
+        fragmentsize: u64,
+        fragmentcontext: *mut *mut core::ffi::c_void,
+    ) -> windows::core::Result<()> {
+        if fragmentstart.is_null() || fragmentcontext.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        let Some(end) = fileoffset.checked_add(fragmentsize) else {
+            return Err(E_INVALIDARG.into());
+        };
+        if end > self.font.len as u64 {
+            return Err(E_INVALIDARG.into());
+        }
+        unsafe {
+            *fragmentstart = self.font.base().add(fileoffset as usize) as *mut core::ffi::c_void;
+            *fragmentcontext = std::ptr::null_mut();
+        }
+        Ok(())
+    }
+
+    fn ReleaseFileFragment(&self, _fragmentcontext: *mut core::ffi::c_void) {}
+
+    fn GetFileSize(&self) -> windows::core::Result<u64> {
+        Ok(self.font.len as u64)
+    }
+
+    fn GetLastWriteTime(&self) -> windows::core::Result<u64> {
+        Ok(self.font.last_write)
+    }
+}
+
+#[implement(IDWriteFontFileLoader)]
+struct MmapFontLoader {
+    font: Arc<MappedFont>,
+}
+
+impl IDWriteFontFileLoader_Impl for MmapFontLoader_Impl {
+    fn CreateStreamFromKey(
+        &self,
+        key: *const core::ffi::c_void,
+        key_size: u32,
+    ) -> windows::core::Result<IDWriteFontFileStream> {
+        if key.is_null() || key_size as usize != std::mem::size_of::<u32>() {
+            return Err(E_INVALIDARG.into());
+        }
+        if unsafe { *(key as *const u32) } != FONT_KEY {
+            return Err(E_INVALIDARG.into());
+        }
+        Ok(MmapFontStream {
+            font: self.font.clone(),
+        }
+        .into())
+    }
+}
+
+/// 映射字体文件供 egui 等调用方零拷贝使用
+pub(crate) fn map_font(path: &std::path::Path) -> Option<Arc<MappedFont>> {
+    Some(Arc::new(MappedFont::open(path)?))
+}
+
+static MMAP_FONT: OnceLock<Option<Arc<MappedFont>>> = OnceLock::new();
+static MMAP_LOADER: OnceLock<Option<IDWriteFontFileLoader>> = OnceLock::new();
+
+fn mmap_loader(dw: &IDWriteFactory, path: &std::path::Path) -> Option<IDWriteFontFileLoader> {
+    let loader = MMAP_LOADER.get_or_init(|| {
+        let font = Arc::new(MappedFont::open(path)?);
+        let obj: IDWriteFontFileLoader = MmapFontLoader { font: font.clone() }.into();
+        let _ = MMAP_FONT.set(Some(font));
+        unsafe {
+            let _ = dw.RegisterFontFileLoader(&obj);
+        }
+        Some(obj)
+    });
+    loader.clone()
+}
+
+/// 实际进入工作集的字体页数 / 总页数，以及进程当前工作集（KB）
+pub fn mapped_font_status() -> Option<(usize, usize, usize)> {
+    let font = MMAP_FONT.get()?.as_ref()?;
+    let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+    let ws = unsafe {
+        if GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+        .is_ok()
+        {
+            pmc.WorkingSetSize / 1024
+        } else {
+            0
+        }
+    };
+    Some((font.resident_pages(), font.total_pages(), ws))
+}
+
+/// 从 mmap 字体建一个私有字体集合（不走系统安装，零拷贝按需读页）
 fn load_collection(dw: &IDWriteFactory, path: &std::path::Path) -> Option<IDWriteFontCollection> {
     unsafe {
         let f3: IDWriteFactory3 = dw.cast().ok()?;
         let builder = f3.CreateFontSetBuilder().ok()?;
         let b1: IDWriteFontSetBuilder1 = builder.cast().ok()?;
-        let p = wide(&path.to_string_lossy());
-        let file = dw.CreateFontFileReference(PCWSTR(p.as_ptr()), None).ok()?;
+        let loader = mmap_loader(dw, path)?;
+        let file = dw
+            .CreateCustomFontFileReference(
+                &FONT_KEY as *const u32 as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+                &loader,
+            )
+            .ok()?;
         b1.AddFontFile(&file).ok()?;
         let set = builder.CreateFontSet().ok()?;
         let coll = f3.CreateFontCollectionFromFontSet(&set).ok()?;

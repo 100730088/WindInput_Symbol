@@ -160,100 +160,102 @@ unsafe fn icon_rgba(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Op
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
 
-    let mut ii = ICONINFO::default();
-    GetIconInfo(hicon, &mut ii).ok()?;
-    let cleanup = |ii: &ICONINFO| {
-        if !ii.hbmColor.is_invalid() {
-            let _ = DeleteObject(HGDIOBJ(ii.hbmColor.0));
+    unsafe {
+        let mut ii = ICONINFO::default();
+        GetIconInfo(hicon, &mut ii).ok()?;
+        let cleanup = |ii: &ICONINFO| {
+            if !ii.hbmColor.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(ii.hbmColor.0));
+            }
+            if !ii.hbmMask.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(ii.hbmMask.0));
+            }
+        };
+        if ii.hbmColor.is_invalid() {
+            cleanup(&ii);
+            return None;
         }
-        if !ii.hbmMask.is_invalid() {
-            let _ = DeleteObject(HGDIOBJ(ii.hbmMask.0));
+
+        let mut bm = BITMAP::default();
+        if GetObjectW(
+            HGDIOBJ(ii.hbmColor.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut _),
+        ) == 0
+        {
+            cleanup(&ii);
+            return None;
         }
-    };
-    if ii.hbmColor.is_invalid() {
-        cleanup(&ii);
-        return None;
-    }
+        let (w, h) = (bm.bmWidth, bm.bmHeight);
+        if w <= 0 || h <= 0 || w > 256 || h > 256 {
+            cleanup(&ii);
+            return None;
+        }
 
-    let mut bm = BITMAP::default();
-    if GetObjectW(
-        HGDIOBJ(ii.hbmColor.0),
-        std::mem::size_of::<BITMAP>() as i32,
-        Some(&mut bm as *mut _ as *mut _),
-    ) == 0
-    {
-        cleanup(&ii);
-        return None;
-    }
-    let (w, h) = (bm.bmWidth, bm.bmHeight);
-    if w <= 0 || h <= 0 || w > 256 || h > 256 {
-        cleanup(&ii);
-        return None;
-    }
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h; // 负高度 = 自上而下，省得再翻转
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB.0;
 
-    let mut bi = BITMAPINFO::default();
-    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h; // 负高度 = 自上而下，省得再翻转
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB.0;
-
-    let mut buf = vec![0u8; (w * h * 4) as usize];
-    let hdc = GetDC(None);
-    if hdc.is_invalid() {
-        cleanup(&ii);
-        return None;
-    }
-    let n = GetDIBits(
-        hdc,
-        ii.hbmColor,
-        0,
-        h as u32,
-        Some(buf.as_mut_ptr() as *mut _),
-        &mut bi,
-        DIB_RGB_COLORS,
-    );
-
-    // alpha 全 0 的旧式图标：用 mask 的 1 位（1 = 透明）补出 alpha
-    if n != 0 && !buf.chunks_exact(4).any(|p| p[3] != 0) && !ii.hbmMask.is_invalid() {
-        let stride = ((w as usize + 31) / 32) * 4;
-        let mut bi1 = BITMAPINFO::default();
-        bi1.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bi1.bmiHeader.biWidth = w;
-        bi1.bmiHeader.biHeight = -h;
-        bi1.bmiHeader.biPlanes = 1;
-        bi1.bmiHeader.biBitCount = 1;
-        bi1.bmiHeader.biCompression = BI_RGB.0;
-        let mut mask = vec![0u8; stride * h as usize];
-        GetDIBits(
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let hdc = GetDC(None);
+        if hdc.is_invalid() {
+            cleanup(&ii);
+            return None;
+        }
+        let n = GetDIBits(
             hdc,
-            ii.hbmMask,
+            ii.hbmColor,
             0,
             h as u32,
-            Some(mask.as_mut_ptr() as *mut _),
-            &mut bi1,
+            Some(buf.as_mut_ptr() as *mut _),
+            &mut bi,
             DIB_RGB_COLORS,
         );
-        for y in 0..h as usize {
-            for x in 0..w as usize {
-                let bit = (mask[y * stride + x / 8] >> (7 - (x % 8))) & 1;
-                // GetDIBits 给的是 BGRA，索引 +3 是 alpha
-                buf[(y * w as usize + x) * 4 + 3] = if bit == 1 { 0 } else { 255 };
+
+        // alpha 全 0 的旧式图标：用 mask 的 1 位（1 = 透明）补出 alpha
+        if n != 0 && !buf.chunks_exact(4).any(|p| p[3] != 0) && !ii.hbmMask.is_invalid() {
+            let stride = ((w as usize + 31) / 32) * 4;
+            let mut bi1 = BITMAPINFO::default();
+            bi1.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi1.bmiHeader.biWidth = w;
+            bi1.bmiHeader.biHeight = -h;
+            bi1.bmiHeader.biPlanes = 1;
+            bi1.bmiHeader.biBitCount = 1;
+            bi1.bmiHeader.biCompression = BI_RGB.0;
+            let mut mask = vec![0u8; stride * h as usize];
+            GetDIBits(
+                hdc,
+                ii.hbmMask,
+                0,
+                h as u32,
+                Some(mask.as_mut_ptr() as *mut _),
+                &mut bi1,
+                DIB_RGB_COLORS,
+            );
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let bit = (mask[y * stride + x / 8] >> (7 - (x % 8))) & 1;
+                    // GetDIBits 给的是 BGRA，索引 +3 是 alpha
+                    buf[(y * w as usize + x) * 4 + 3] = if bit == 1 { 0 } else { 255 };
+                }
             }
         }
-    }
-    ReleaseDC(None, hdc);
-    cleanup(&ii);
+        ReleaseDC(None, hdc);
+        cleanup(&ii);
 
-    if n == 0 {
-        return None;
+        if n == 0 {
+            return None;
+        }
+        // BGRA → RGBA
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        Some((w as usize, h as usize, buf))
     }
-    // BGRA → RGBA
-    for px in buf.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
-    Some((w as usize, h as usize, buf))
 }
 
 /// 以 KEYEVENTF_UNICODE 逐码元发送，不依赖输入法/键盘布局

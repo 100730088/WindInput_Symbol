@@ -14,11 +14,11 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.path.join(ROOT, 'WindInput_Symbol', 'symbols.json')
-# 源字体：完整原版（已归档）；输出直接顶到程序目录的 NotoColorEmoji.ttf
-NOTO = os.path.join(ROOT, 'archive', 'NotoColorEmoji_full.ttf')
+SRC = os.path.join(ROOT, 'Releases', 'data', '键影.json')
+# 源字体：完整原版；输出直接顶到程序目录的 NotoColorEmoji.ttf
+NOTO = os.path.join(ROOT, 'tools', 'fonts', 'NotoColorEmoji.ttf')
 SEGOE = 'C:/Windows/Fonts/seguiemj.ttf'
-OUT = os.path.join(ROOT, 'WindInput_Symbol', 'fonts', 'NotoColorEmoji.ttf')
+OUT = os.path.join(ROOT, 'Releases', 'data', 'NotoColorEmoji.ttf')
 
 from fontTools.ttLib import TTFont
 

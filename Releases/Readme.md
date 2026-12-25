@@ -88,6 +88,7 @@
   config.json                 界面设置（程序自己写，见下）
   data\                       数据目录，和程序放在一起
     键影.json                 默认方案（符号分类 + 符号数据）
+    Unicode.json              随包自带的另一套方案（中英文分类）
     NotoColorEmoji.ttf        备用彩色 emoji 字体（见第五节）
     其它名字.json             想加方案就往这里放 json，文件名（去掉 .json）就是菜单里的方案名
 
@@ -139,10 +140,23 @@
   深色模式下单色字符会用浅色墨水重新渲染（纹理按主题分开缓存），不会出现黑字压在深底上看不见。
 
 七、源码
-  源码与构建工程在同级目录 WindInput_Symbol_src（Rust + eframe/egui）：
-      cd WindInput_Symbol_src && cargo build --release
-  产物 target\release\windinput_symbol.exe，改名成 WindInput_Symbol.exe 放到程序文件夹即可。
+  本发布单元就是仓库里的 Releases/ 目录，源码在仓库根目录（Rust 2024 edition + eframe/egui 0.38 + windows 0.62）：
+      cargo build --release
+  产物 target\release\windinput_symbol.exe，改名成 WindInput_Symbol.exe 覆盖到 Releases\ 即可（需要 Rust 1.85+）。
+  build.rs 把 ⚡ 图标生成多尺寸 PNG ico 并调 windres 嵌入 exe；windres 不可用时只给 warning 跳过，窗口图标仍由运行时绘制。
   注意：程序按 exe 所在目录找 data\ 与 config.json（找不到会回退到上一级、上两级和当前工作目录），
   别把 exe 单独拎出来跑（会报「找不到方案文件」）。
   release 配置做了体积优化（opt-level="z" + LTO + 单 codegen unit + strip + panic=abort），
-  产物约 3.0 MB（优化前约 9.2 MB），功能与字体加载方式不变。
+  产物约 3.5 MB，构建零警告。
+  目录：
+    src\main.rs            窗口、绘制、交互、发送
+    src\config.rs          方案与配置解析、路径回退
+    src\glyph.rs           符号 / emoji 渲染（DirectWrite + Direct2D）
+    src\glyph_prefetch.rs  首屏字形并行预热
+    src\proc_info.rs       目标进程名与图标异步获取
+    src\icon_data.rs       ⚡ 图标像素数据（build.rs 与运行时共用）
+    src\trace.rs           可选启动阶段计时（环境变量 WIS_STARTUP_TRACE）
+    src\win.rs             Windows API 封装
+    build.rs               生成并嵌入 exe 图标
+    tools\                 数据生成脚本与源数据（脚本说明见 tools\README.md）
+    docs\_archive\         开发期归档、逆向与表格材料（不进仓库）
